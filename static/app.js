@@ -9,25 +9,9 @@ const metadataList = document.getElementById('metadata-list');
 const previewContainer = document.getElementById('preview-container');
 const analysisView = document.getElementById('segmented-view');
 const pdfViewContainer = document.getElementById('pdf-view-container');
-const layerControls = document.getElementById('layer-controls');
-
 let loadingTimer = null;
 let activeUploadToken = 0;
 let currentAnalysisSnapshot = null;
-
-const FILTER_DEFINITIONS = [
-    { key: 'system', label: '시스템' },
-    { key: 'measure', label: '마디' },
-    { key: 'chord', label: '코드' },
-    { key: 'time_signature', label: '박자' },
-    { key: 'clef', label: '음자리표' },
-    { key: 'key_signature', label: '조표' },
-    { key: 'accidental', label: '임시표' },
-    { key: 'note', label: '음표' },
-    { key: 'rest', label: '쉼표' },
-    { key: 'barline', label: '마디선' },
-];
-const activeLayerTypes = new Set(FILTER_DEFINITIONS.map((item) => item.key));
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
 
@@ -46,6 +30,7 @@ const META_LABELS = {
 };
 
 const TYPE_LABELS = {
+    vertical_line: 'Vertical Line',
     barline: 'Barline',
     chord: 'Chord',
     time_signature: 'Time Signature',
@@ -89,8 +74,6 @@ fileInput.addEventListener('change', (event) => {
     }
 });
 
-initializeLayerControls();
-
 async function handleFileUpload(file) {
     const uploadToken = ++activeUploadToken;
     const formData = new FormData();
@@ -105,7 +88,7 @@ async function handleFileUpload(file) {
     analysisView.innerHTML = '';
     pdfViewContainer.innerHTML = '';
     currentAnalysisSnapshot = null;
-    statusText.innerText = '업로드 완료. OMR로 악보 기호를 분석하는 중...';
+    statusText.innerText = '업로드 완료. 악보를 분석하는 중...';
     startLoadingTimer(estimatedSeconds);
 
     try {
@@ -317,17 +300,9 @@ function renderFilteredAnalysis() {
         return;
     }
 
-    const { items, systems, measures } = filterSnapshot(currentAnalysisSnapshot);
+    const { items, systems, measures } = currentAnalysisSnapshot;
     renderOverlaysForCurrentPages(items, systems, measures);
     renderAnalysisPanels(items, systems, measures);
-}
-
-function filterSnapshot(snapshot) {
-    return {
-        items: snapshot.items.filter((item) => activeLayerTypes.has(item.type)),
-        systems: activeLayerTypes.has('system') ? snapshot.systems : [],
-        measures: activeLayerTypes.has('measure') ? snapshot.measures : [],
-    };
 }
 
 function renderOverlaysForCurrentPages(items, systems, measures) {
@@ -363,34 +338,11 @@ function renderOverlay(stage, items, systems, measures) {
     const overlay = document.createElement('div');
     overlay.className = 'score-overlay';
 
-    systems.forEach((system) => {
-        overlay.appendChild(createOverlayMarker({
-            ...system,
-            type: 'system',
-            label: `System ${system.system}`,
-            details: {
-                track_count: String(system.track_count),
-            },
-        }));
-    });
-
-    measures.forEach((measure) => {
-        overlay.appendChild(createOverlayMarker({
-            ...measure,
-            type: 'measure',
-            label: `Measure ${measure.index}`,
-            details: {
-                chords: measure.chords.length ? measure.chords.join(', ') : 'none',
-                time_signature: measure.time_signature || 'unknown',
-            },
-            track: null,
-            group: null,
-        }));
-    });
-
-    items.forEach((item) => {
+    items
+        .filter((item) => item.type === 'vertical_line')
+        .forEach((item) => {
         overlay.appendChild(createOverlayMarker(item));
-    });
+        });
 
     stage.appendChild(overlay);
 }
@@ -398,15 +350,20 @@ function renderOverlay(stage, items, systems, measures) {
 function createOverlayMarker(item) {
     const marker = document.createElement('div');
     marker.className = `analysis-marker analysis-marker--${item.type || 'generic'}`;
-    if (item.type === 'chord') {
-        marker.classList.add('analysis-marker--clickable');
-        marker.tabIndex = 0;
-    }
     marker.style.left = `${item.bbox[0] * 100}%`;
     marker.style.top = `${item.bbox[1] * 100}%`;
-    marker.style.width = `${Math.max(item.type === 'barline' ? 0.3 : 0.55, (item.bbox[2] - item.bbox[0]) * 100)}%`;
+    marker.style.width = `${Math.max(0.22, (item.bbox[2] - item.bbox[0]) * 100)}%`;
     marker.style.height = `${Math.max(0.55, (item.bbox[3] - item.bbox[1]) * 100)}%`;
     marker.title = buildOverlayLines(item).join(' | ');
+
+    if (item.type === 'vertical_line' && item.details) {
+        if (item.details.stroke_color) {
+            marker.style.borderColor = item.details.stroke_color;
+        }
+        if (item.details.fill_color) {
+            marker.style.background = item.details.fill_color;
+        }
+    }
 
     const tooltip = createTooltip(item);
     marker.appendChild(tooltip);
@@ -416,34 +373,9 @@ function createOverlayMarker(item) {
         label.className = 'analysis-inline-label';
         label.innerText = item.label;
         marker.appendChild(label);
-        attachChordInteractions(marker);
     }
 
     return marker;
-}
-
-function attachChordInteractions(marker) {
-    const toggleActiveState = () => {
-        const overlay = marker.parentElement;
-        const isActive = marker.classList.contains('is-active');
-        overlay?.querySelectorAll('.analysis-marker--chord.is-active').forEach((node) => {
-            if (node !== marker) {
-                node.classList.remove('is-active');
-            }
-        });
-        marker.classList.toggle('is-active', !isActive);
-    };
-
-    marker.addEventListener('click', (event) => {
-        event.stopPropagation();
-        toggleActiveState();
-    });
-    marker.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            toggleActiveState();
-        }
-    });
 }
 
 function formatOverlayLabel(item) {
@@ -524,7 +456,7 @@ function renderAnalysisPanels(items, systems, measures) {
     if (!items.length && !systems.length && !measures.length) {
         const empty = document.createElement('p');
         empty.className = 'empty-state';
-        empty.innerText = 'OMR 결과를 표시할 항목이 없습니다. 악보 품질이나 PDF 페이지 상태를 확인해보세요.';
+        empty.innerText = '표시할 분석 항목이 없습니다. 악보 품질이나 PDF 페이지 상태를 확인해보세요.';
         analysisView.appendChild(empty);
         return;
     }
@@ -574,7 +506,7 @@ function renderAnalysisPanels(items, systems, measures) {
             if (group.items.length) {
                 panel.appendChild(
                     buildPanelSection(
-                        'OMR Items',
+                        'Analysis Items',
                         group.items
                             .slice()
                             .sort(compareAnalysisItems)
@@ -717,34 +649,4 @@ function createItemCard(item) {
     chip.appendChild(meta);
 
     return chip;
-}
-
-function initializeLayerControls() {
-    layerControls.innerHTML = '';
-
-    FILTER_DEFINITIONS.forEach((definition) => {
-        const label = document.createElement('label');
-        label.className = 'layer-chip';
-
-        const input = document.createElement('input');
-        input.type = 'checkbox';
-        input.checked = true;
-        input.dataset.layerType = definition.key;
-        input.addEventListener('change', (event) => {
-            const layerType = event.target.dataset.layerType;
-            if (event.target.checked) {
-                activeLayerTypes.add(layerType);
-            } else {
-                activeLayerTypes.delete(layerType);
-            }
-            renderFilteredAnalysis();
-        });
-        label.appendChild(input);
-
-        const text = document.createElement('span');
-        text.innerText = definition.label;
-        label.appendChild(text);
-
-        layerControls.appendChild(label);
-    });
 }

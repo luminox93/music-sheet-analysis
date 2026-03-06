@@ -1,9 +1,8 @@
-import os
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from app.api.endpoints import (
+    _reduce_to_chord_analysis,
     _run_analysis_task,
     _select_analysis_functions,
     tasks,
@@ -34,9 +33,6 @@ class ApiEndpointSelectionTests(unittest.TestCase):
         self.assertIsNone(final_fn)
 
     def test_run_analysis_task_fails_when_final_result_is_empty(self):
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            file_path = handle.name
-
         empty_final_payload = (
             [],
             {"engine": "Full OMR", "pages": "1"},
@@ -45,26 +41,56 @@ class ApiEndpointSelectionTests(unittest.TestCase):
         )
 
         with patch("app.api.endpoints._select_analysis_functions", return_value=(None, lambda _: empty_final_payload)):
-            _run_analysis_task("task-omr", file_path, ".png")
+            _run_analysis_task("task-omr", b"fake-image", ".png")
 
         task = tasks["task-omr"]
         self.assertEqual(task["status"], "failed")
         self.assertEqual(task["stage"], "failed")
-        self.assertEqual(task["error"], "Empty OMR result")
-        self.assertFalse(os.path.exists(file_path))
+        self.assertEqual(task["error"], "Empty analysis result")
 
     def test_run_analysis_task_marks_failure_when_omr_raises(self):
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            file_path = handle.name
-
         with patch("app.api.endpoints._select_analysis_functions", return_value=(None, lambda _: (_ for _ in ()).throw(RuntimeError("omr failed")))):
-            _run_analysis_task("task-omr", file_path, ".png")
+            _run_analysis_task("task-omr", b"fake-image", ".png")
 
         task = tasks["task-omr"]
         self.assertEqual(task["status"], "failed")
         self.assertEqual(task["stage"], "failed")
         self.assertEqual(task["error"], "omr failed")
-        self.assertFalse(os.path.exists(file_path))
+
+    def test_reduce_to_chord_analysis_keeps_chords_and_vertical_lines(self):
+        items = [
+            {"type": "chord", "label": "C"},
+            {"type": "vertical_line", "label": "VerticalLine", "details": {"color": "#64748b", "profile": "short-thin"}},
+            {"type": "barline", "label": "Barline"},
+            {"type": "note", "label": "QUARTER"},
+        ]
+        metadata = {
+            "engine": "Full OMR + Text",
+            "pages": "1",
+            "systems": "1",
+            "notes": "1",
+            "rests": "0",
+            "clefs": "0",
+            "accidentals": "0",
+            "key_signatures": "0",
+            "barlines": "1",
+            "chords": "1",
+            "time_signature": "4/4",
+        }
+
+        reduced_items, reduced_metadata = _reduce_to_chord_analysis(items, metadata)
+
+        self.assertEqual(
+            reduced_items,
+            [
+                {"type": "chord", "label": "C"},
+                {"type": "vertical_line", "label": "VerticalLine", "details": {"color": "#64748b", "profile": "short-thin"}},
+            ],
+        )
+        self.assertEqual(reduced_metadata["notes"], "0")
+        self.assertEqual(reduced_metadata["barlines"], "0")
+        self.assertEqual(reduced_metadata["chords"], "1")
+        self.assertEqual(reduced_metadata["vertical_lines"], "1")
 
 
 if __name__ == "__main__":

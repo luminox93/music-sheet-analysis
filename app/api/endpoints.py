@@ -1,5 +1,3 @@
-import os
-import shutil
 import threading
 import uuid
 from typing import Any, Dict, List, Optional
@@ -10,9 +8,6 @@ from pydantic import BaseModel
 from app.services.analyzer import SheetMusicAnalyzer
 
 router = APIRouter()
-
-UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 tasks: Dict[str, Dict[str, Any]] = {}
 tasks_lock = threading.Lock()
@@ -93,8 +88,33 @@ def _has_overlay_results(items: Optional[List[Dict[str, Any]]], systems: Optiona
     return bool(items or systems or measures)
 
 
+def _reduce_to_chord_analysis(
+    items: Optional[List[Dict[str, Any]]],
+    metadata: Optional[Dict[str, str]],
+) -> tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, str]]]:
+    reduced_items = [
+        item for item in (items or [])
+        if item.get("type") in {"chord", "vertical_line"}
+    ]
+    chord_items = [item for item in reduced_items if item.get("type") == "chord"]
+    vertical_line_items = [item for item in reduced_items if item.get("type") == "vertical_line"]
+    if metadata is None:
+        return reduced_items, None
+
+    reduced = dict(metadata)
+    reduced["notes"] = "0"
+    reduced["rests"] = "0"
+    reduced["clefs"] = "0"
+    reduced["accidentals"] = "0"
+    reduced["key_signatures"] = "0"
+    reduced["barlines"] = "0"
+    reduced["chords"] = str(len(chord_items))
+    reduced["vertical_lines"] = str(len(vertical_line_items))
+    return reduced_items, reduced
+
+
 def _select_analysis_functions(extension: str):
-    # OCR/text preview paths are intentionally disabled while OMR-only mode is active.
+    # Current pipeline uses PDF vector/text parsing and image OCR in-memory.
     if extension == ".pdf":
         return None, SheetMusicAnalyzer.extract_omr_from_pdf
     if extension in {".png", ".jpg", ".jpeg", ".webp"}:
@@ -102,7 +122,7 @@ def _select_analysis_functions(extension: str):
     return None, None
 
 
-def _run_analysis_task(task_id: str, file_path: str, extension: str) -> None:
+def _run_analysis_task(task_id: str, file_bytes: bytes, extension: str) -> None:
     preview_fn, final_fn = _select_analysis_functions(extension)
     if final_fn is None:
         _update_task(
@@ -116,28 +136,27 @@ def _run_analysis_task(task_id: str, file_path: str, extension: str) -> None:
             measures=None,
             error="Unsupported file format",
         )
-        if os.path.exists(file_path):
-            os.remove(file_path)
         return
 
     try:
         _update_task(
             task_id,
             status="processing",
-            stage="omr",
-            message="OMR로 악보 전체를 분석 중...",
+            stage="analyzing",
+            message="악보를 분석 중...",
             error=None,
         )
 
-        items, metadata, systems, measures = final_fn(file_path)
+        items, metadata, systems, measures = final_fn(file_bytes)
+        items, metadata = _reduce_to_chord_analysis(items, metadata)
         if not _has_overlay_results(items, systems, measures):
-            raise RuntimeError("Empty OMR result")
+            raise RuntimeError("Empty analysis result")
 
         _update_task(
             task_id,
             status="completed",
             stage="completed",
-            message="OMR 악보 분석이 완료되었습니다.",
+            message="악보 분석이 완료되었습니다.",
             result=items,
             metadata=metadata,
             systems=systems,
@@ -149,32 +168,27 @@ def _run_analysis_task(task_id: str, file_path: str, extension: str) -> None:
             task_id,
             status="failed",
             stage="failed",
-            message="OMR 악보 분석에 실패했습니다.",
+            message="악보 분석에 실패했습니다.",
             result=None,
             metadata=None,
             systems=None,
             measures=None,
             error=str(exc),
         )
-    finally:
-        if os.path.exists(file_path):
-            os.remove(file_path)
 
 
 @router.post("/upload", response_model=UploadResponse)
 async def upload_file(file: UploadFile = File(...)):
     task_id = str(uuid.uuid4())
-    extension = os.path.splitext(file.filename or "")[1].lower()
-    file_path = os.path.join(UPLOAD_DIR, f"{task_id}{extension}")
-
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    filename = file.filename or ""
+    extension = f".{filename.rsplit('.', 1)[1].lower()}" if "." in filename else ""
+    file_bytes = await file.read()
 
     task = _update_task(
         task_id,
         status="processing",
         stage="queued",
-        message="업로드가 완료되었습니다. OMR 분석을 시작합니다.",
+        message="업로드가 완료되었습니다. 악보 분석을 시작합니다.",
         result=None,
         metadata=None,
         systems=None,
@@ -184,8 +198,6 @@ async def upload_file(file: UploadFile = File(...)):
 
     preview_fn, final_fn = _select_analysis_functions(extension)
     if final_fn is None:
-        if os.path.exists(file_path):
-            os.remove(file_path)
         task = _update_task(
             task_id,
             status="failed",
@@ -199,7 +211,7 @@ async def upload_file(file: UploadFile = File(...)):
         )
         return _build_upload_response(task_id, task)
 
-    worker = threading.Thread(target=_run_analysis_task, args=(task_id, file_path, extension), daemon=True)
+    worker = threading.Thread(target=_run_analysis_task, args=(task_id, file_bytes, extension), daemon=True)
     worker.start()
     return _build_upload_response(task_id, task)
 

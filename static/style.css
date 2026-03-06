@@ -179,31 +179,6 @@ header p {
     background: rgba(255, 255, 255, 0.03);
 }
 
-.layer-controls {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.6rem;
-    margin-top: 0.9rem;
-}
-
-.layer-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.45rem 0.75rem;
-    border-radius: 999px;
-    border: 1px solid var(--glass-border);
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-muted);
-    font-size: 0.84rem;
-    cursor: pointer;
-    user-select: none;
-}
-
-.layer-chip input {
-    accent-color: #38bdf8;
-}
-
 .stage-head h2,
 .analysis-panel-title {
     font-family: 'Outfit', sans-serif;
@@ -277,6 +252,13 @@ header p {
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
 }
 
+.analysis-marker--vertical_line {
+    border-radius: 999px;
+    min-width: 8px;
+    background: rgba(100, 116, 139, 0.34);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22), 0 0 10px rgba(15, 23, 42, 0.18);
+}
+
 .analysis-marker--system {
     border-color: rgba(71, 85, 105, 0.88);
     background: rgba(148, 163, 184, 0.08);
@@ -323,20 +305,6 @@ header p {
     transform: scale(1.03);
     box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18), 0 0 18px rgba(15, 23, 42, 0.18);
     z-index: 4;
-}
-
-.analysis-marker--clickable {
-    cursor: pointer;
-}
-
-.analysis-marker.is-active {
-    z-index: 5;
-    box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.16), 0 0 18px rgba(56, 189, 248, 0.28);
-}
-
-.analysis-marker--chord.is-active {
-    background: rgba(14, 165, 233, 0.38);
-    border-color: rgba(2, 132, 199, 1);
 }
 
 .analysis-tooltip {
@@ -387,8 +355,7 @@ header p {
     box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
 }
 
-.analysis-marker--chord:hover .analysis-inline-label,
-.analysis-marker--chord.is-active .analysis-inline-label {
+.analysis-marker--chord:hover .analysis-inline-label {
     opacity: 1;
 }
 
