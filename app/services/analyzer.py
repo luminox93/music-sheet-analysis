@@ -1,36 +1,25 @@
-import os
-import pickle
 import re
-import tempfile
-import threading
-import warnings
+from io import BytesIO
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-import cv2
 import fitz
 import numpy as np
-import onnxruntime as rt
-from PIL import Image, ImageFilter, ImageOps
-
-os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
-if not hasattr(np, "int"):
-    np.int = int  # type: ignore[attr-defined]
-
-from oemer import ete as oemer_ete
-from oemer import layers as oemer_layers
-from oemer import inference as oemer_inference
-from oemer.dewarp import dewarp, estimate_coords
-from oemer.inference import resize_image
-from oemer.note_group_extraction import extract as group_extract
-from oemer.notehead_extraction import extract as note_extract
-from oemer.rhythm_extraction import extract as rhythm_extract
-from oemer.staffline_extraction import extract as staff_extract
-from oemer.symbol_extraction import extract as symbol_extract
-from oemer.symbol_extraction import gen_barlines, parse_barlines
+from PIL import Image
 
 
 class SheetMusicAnalyzer:
+    VERTICAL_LINE_COLOR_MAP = {
+        "short-thin": ("#64748b", "rgba(100, 116, 139, 0.24)"),
+        "short-medium": ("#2563eb", "rgba(37, 99, 235, 0.22)"),
+        "short-thick": ("#7c3aed", "rgba(124, 58, 237, 0.22)"),
+        "medium-thin": ("#0891b2", "rgba(8, 145, 178, 0.22)"),
+        "medium-medium": ("#0f766e", "rgba(15, 118, 110, 0.22)"),
+        "medium-thick": ("#4f46e5", "rgba(79, 70, 229, 0.22)"),
+        "long-thin": ("#ca8a04", "rgba(202, 138, 4, 0.22)"),
+        "long-medium": ("#ea580c", "rgba(234, 88, 12, 0.22)"),
+        "long-thick": ("#dc2626", "rgba(220, 38, 38, 0.22)"),
+    }
     NON_CHORD_MARKINGS = {"I", "V", "p", "f", "m", "C.", "T", "A", "B", "TAB"}
     CHORD_PATTERN = re.compile(r"^[A-G][b#]?(?:maj|min|m|M|dim|aug|sus|add|o|ø|alt)?(?:[\d\(\),#b\+alt|sus]+)?(?:\/[A-G][b#]?)?$")
     TS_PATTERN = re.compile(r"^\d{1,2}/\d{1,2}$")
@@ -53,14 +42,12 @@ class SheetMusicAnalyzer:
         "chord": 1,
         "barline": 2,
     }
-    OMR_LOCK = threading.Lock()
-
     @staticmethod
-    def extract_text_from_pdf(pdf_path: str):
+    def extract_text_from_pdf(pdf_bytes: bytes):
         items: List[Dict[str, Any]] = []
         systems: List[Dict[str, Any]] = []
 
-        doc = fitz.open(pdf_path)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             for page_index, page in enumerate(doc):
                 page_number = page_index + 1
@@ -71,20 +58,20 @@ class SheetMusicAnalyzer:
             doc.close()
 
         measures = SheetMusicAnalyzer._build_measures(items, systems)
-        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR + PDF Text")
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="PDF Vector + Text")
         return items, metadata, systems, measures
 
     @staticmethod
-    def extract_omr_from_pdf(pdf_path: str):
+    def extract_omr_from_pdf(pdf_bytes: bytes):
         items: List[Dict[str, Any]] = []
         systems: List[Dict[str, Any]] = []
 
-        doc = fitz.open(pdf_path)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             for page_index, page in enumerate(doc):
                 page_number = page_index + 1
                 try:
-                    page_items, page_systems = SheetMusicAnalyzer._extract_full_score_from_pdf_page(page, page_number)
+                    page_items, page_systems = SheetMusicAnalyzer._extract_pdf_page_items(page, page_number)
                 except Exception:
                     continue
                 items.extend(page_items)
@@ -93,15 +80,15 @@ class SheetMusicAnalyzer:
             doc.close()
 
         measures = SheetMusicAnalyzer._build_measures(items, systems)
-        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR")
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="PDF Vector + Text")
         return items, metadata, systems, measures
 
     @staticmethod
-    def extract_preview_from_pdf(pdf_path: str):
+    def extract_preview_from_pdf(pdf_bytes: bytes):
         items: List[Dict[str, Any]] = []
         systems: List[Dict[str, Any]] = []
 
-        doc = fitz.open(pdf_path)
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             for page_index, page in enumerate(doc):
                 page_number = page_index + 1
@@ -116,27 +103,19 @@ class SheetMusicAnalyzer:
         return items, metadata, systems, measures
 
     @staticmethod
-    def extract_text_from_image(image_path: str):
-        omr_items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(image_path, 1)
-        text_items = SheetMusicAnalyzer._extract_image_text_items(image_path)
-        items = SheetMusicAnalyzer._assign_items_to_systems(text_items + omr_items, systems)
-        measures = SheetMusicAnalyzer._build_measures(items, systems)
-        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR + Text")
-        return items, metadata, systems, measures
+    def extract_text_from_image(image_bytes: bytes):
+        return SheetMusicAnalyzer.extract_preview_from_image(image_bytes)
 
     @staticmethod
-    def extract_omr_from_image(image_path: str):
-        items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(image_path, 1)
-        measures = SheetMusicAnalyzer._build_measures(items, systems)
-        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR")
-        return items, metadata, systems, measures
+    def extract_omr_from_image(image_bytes: bytes):
+        return SheetMusicAnalyzer.extract_preview_from_image(image_bytes)
 
     @staticmethod
-    def extract_preview_from_image(image_path: str):
-        with Image.open(image_path) as image:
+    def extract_preview_from_image(image_bytes: bytes):
+        with Image.open(BytesIO(image_bytes)) as image:
             width, height = image.size
 
-        text_items = SheetMusicAnalyzer._extract_image_text_items(image_path)
+        text_items = SheetMusicAnalyzer._extract_image_text_items(image_bytes)
         system_ranges = SheetMusicAnalyzer._detect_systems_from_chords(
             [item for item in text_items if item["type"] == "chord"],
             int(height),
@@ -152,16 +131,16 @@ class SheetMusicAnalyzer:
         ]
         items = SheetMusicAnalyzer._assign_items_to_systems(text_items, systems)
         measures: List[Dict[str, Any]] = []
-        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="OCR Preview")
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Image OCR")
         return items, metadata, systems, measures
 
     @staticmethod
     def _extract_pdf_page_items(page: fitz.Page, page_number: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         text_items: List[Dict[str, Any]] = []
-        omr_items: List[Dict[str, Any]] = []
+        vector_items: List[Dict[str, Any]] = []
         systems: List[Dict[str, Any]] = []
         text_error: Optional[Exception] = None
-        omr_error: Optional[Exception] = None
+        vector_error: Optional[Exception] = None
 
         try:
             text_items = SheetMusicAnalyzer._extract_pdf_text_items(page, page_number)
@@ -169,21 +148,28 @@ class SheetMusicAnalyzer:
             text_error = exc
 
         try:
-            omr_items, systems = SheetMusicAnalyzer._extract_full_score_from_pdf_page(page, page_number)
+            vector_items, systems = SheetMusicAnalyzer._extract_full_score_from_pdf_page(page, page_number)
         except Exception as exc:
-            omr_error = exc
+            vector_error = exc
 
         if systems:
-            items = SheetMusicAnalyzer._assign_items_to_systems(text_items + omr_items, systems)
+            items = SheetMusicAnalyzer._assign_items_to_systems(text_items + vector_items, systems)
             return items, systems
 
         if text_items:
-            return SheetMusicAnalyzer._extract_pdf_page_text_only(page, page_number, text_items=text_items)
+            text_only_items, text_only_systems = SheetMusicAnalyzer._extract_pdf_page_text_only(page, page_number, text_items=text_items)
+            if vector_items:
+                combined_items = SheetMusicAnalyzer._assign_items_to_systems(text_only_items + vector_items, text_only_systems)
+                return combined_items, text_only_systems
+            return text_only_items, text_only_systems
+
+        if vector_items:
+            return vector_items, []
 
         if text_error is not None:
             raise text_error
-        if omr_error is not None:
-            raise omr_error
+        if vector_error is not None:
+            raise vector_error
         return [], []
 
     @staticmethod
@@ -211,20 +197,191 @@ class SheetMusicAnalyzer:
 
     @staticmethod
     def _extract_full_score_from_pdf_page(page: fitz.Page, page_number: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False)
-        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-        cropped_image, crop_box = SheetMusicAnalyzer._crop_pdf_music_region(image)
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            cropped_image.save(handle.name)
-            temp_path = handle.name
-        try:
-            items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(temp_path, page_number, skip_deskew=True)
-            return (
-                SheetMusicAnalyzer._remap_page_payload(items, crop_box, image.size),
-                SheetMusicAnalyzer._remap_page_payload(systems, crop_box, image.size),
+        width = float(page.rect.width)
+        height = float(page.rect.height)
+        raw_systems = SheetMusicAnalyzer._extract_pdf_staff_systems(page, width, height)
+        systems = [
+            {
+                "page": page_number,
+                "system": system["system"],
+                "track_count": 1,
+                "bbox": SheetMusicAnalyzer._normalize_bbox(system["bbox"], width, height),
+            }
+            for system in raw_systems
+        ]
+        items = SheetMusicAnalyzer._extract_pdf_vertical_line_items(page, page_number, raw_systems, width, height)
+        items.extend(SheetMusicAnalyzer._extract_pdf_barlines(page, page_number, raw_systems, width, height))
+        return items, systems
+
+    @staticmethod
+    def _extract_pdf_vertical_line_items(
+        page: fitz.Page,
+        page_number: int,
+        systems: List[Dict[str, Any]],
+        width: float,
+        height: float,
+    ) -> List[Dict[str, Any]]:
+        lines = SheetMusicAnalyzer._extract_vertical_lines_from_page(page, width, height, systems)
+        items: List[Dict[str, Any]] = []
+        for line in lines:
+            matched_system = None
+            for system in systems:
+                if system["bbox"][1] <= line["y1"] and system["bbox"][3] >= line["y0"]:
+                    matched_system = system
+                    break
+            details = SheetMusicAnalyzer._describe_vertical_line(line)
+            half_width = max(line["thickness"] / 2.0, 0.8)
+
+            items.append(
+                {
+                    "type": "vertical_line",
+                    "label": "VerticalLine",
+                    "bbox": SheetMusicAnalyzer._normalize_bbox([line["x"] - half_width, line["y0"], line["x"] + half_width, line["y1"]], width, height),
+                    "page": page_number,
+                    "system": matched_system["system"] if matched_system is not None else None,
+                    "group": (matched_system["system"] - 1) if matched_system is not None else None,
+                    "track": None,
+                    "details": details,
+                }
             )
-        finally:
-            os.remove(temp_path)
+        return items
+
+    @staticmethod
+    def _describe_vertical_line(line: Dict[str, float]) -> Dict[str, str]:
+        length_bucket = SheetMusicAnalyzer._bucket_vertical_line_length(line["height"])
+        thickness_bucket = SheetMusicAnalyzer._bucket_vertical_line_thickness(line["thickness"])
+        profile = f"{length_bucket}-{thickness_bucket}"
+        stroke_color, fill_color = SheetMusicAnalyzer.VERTICAL_LINE_COLOR_MAP.get(
+            profile,
+            ("#475569", "rgba(71, 85, 105, 0.2)"),
+        )
+        return {
+            "source": "pdf_vector",
+            "color": stroke_color,
+            "stroke_color": stroke_color,
+            "fill_color": fill_color,
+            "profile": profile,
+            "length_bucket": length_bucket,
+            "thickness_bucket": thickness_bucket,
+            "length": f"{line['height']:.2f}",
+            "thickness": f"{line['thickness']:.2f}",
+        }
+
+    @staticmethod
+    def _bucket_vertical_line_length(length: float) -> str:
+        if length >= 110:
+            return "long"
+        if length >= 48:
+            return "medium"
+        return "short"
+
+    @staticmethod
+    def _bucket_vertical_line_thickness(thickness: float) -> str:
+        if thickness >= 2.4:
+            return "thick"
+        if thickness >= 1.25:
+            return "medium"
+        return "thin"
+
+    @staticmethod
+    def _extract_horizontal_lines_from_page(page: fitz.Page, width: float, height: float) -> List[Dict[str, float]]:
+        try:
+            drawings = page.get_drawings()
+        except Exception:
+            return []
+
+        min_length = max(width * 0.12, 36.0)
+        tolerance = max(height * 0.0012, 1.0)
+        lines: List[Dict[str, float]] = []
+        for drawing in drawings:
+            line_width = float(drawing.get("width") or 1.0)
+            for item in drawing.get("items", []):
+                op = item[0]
+                if op == "l":
+                    p1, p2 = item[1], item[2]
+                    x0, y0 = float(p1.x), float(p1.y)
+                    x1, y1 = float(p2.x), float(p2.y)
+                    if abs(y0 - y1) <= tolerance and abs(x1 - x0) >= min_length:
+                        lines.append(
+                            {
+                                "x0": min(x0, x1),
+                                "x1": max(x0, x1),
+                                "y": (y0 + y1) / 2,
+                                "linewidth": line_width,
+                            }
+                        )
+                elif op == "re":
+                    rect = item[1]
+                    rect_width = float(rect.width)
+                    rect_height = float(rect.height)
+                    if rect_width >= min_length and rect_height <= max(tolerance * 1.5, 2.0):
+                        lines.append(
+                            {
+                                "x0": float(rect.x0),
+                                "x1": float(rect.x1),
+                                "y": float(rect.y0 + rect.y1) / 2,
+                                "linewidth": max(line_width, rect_height),
+                            }
+                        )
+
+        if not lines:
+            return []
+
+        lines.sort(key=lambda line: (line["y"], line["x0"]))
+        merged: List[Dict[str, float]] = [lines[0].copy()]
+        for line in lines[1:]:
+            current = merged[-1]
+            y_close = abs(line["y"] - current["y"]) <= tolerance
+            x_overlap = max(0.0, min(line["x1"], current["x1"]) - max(line["x0"], current["x0"]))
+            min_width = max(1.0, min(line["x1"] - line["x0"], current["x1"] - current["x0"]))
+            if y_close and x_overlap / min_width >= 0.6:
+                current["x0"] = min(current["x0"], line["x0"])
+                current["x1"] = max(current["x1"], line["x1"])
+                current["y"] = (current["y"] + line["y"]) / 2
+                current["linewidth"] = max(current["linewidth"], line["linewidth"])
+            else:
+                merged.append(line.copy())
+        return merged
+
+    @staticmethod
+    def _extract_pdf_staff_systems(page: fitz.Page, width: float, height: float) -> List[Dict[str, Any]]:
+        lines = SheetMusicAnalyzer._extract_horizontal_lines_from_page(page, width, height)
+        if len(lines) < 5:
+            return []
+
+        staffs: List[Dict[str, Any]] = []
+        idx = 0
+        while idx <= len(lines) - 5:
+            cand = lines[idx:idx + 5]
+            gaps = [cand[pos + 1]["y"] - cand[pos]["y"] for pos in range(4)]
+            if any(gap <= 0 for gap in gaps):
+                idx += 1
+                continue
+
+            avg_gap = sum(gaps) / len(gaps)
+            if avg_gap <= 0:
+                idx += 1
+                continue
+
+            evenly_spaced = max(gaps) <= avg_gap * 1.35 and min(gaps) >= avg_gap * 0.65
+            shared_x0 = max(line["x0"] for line in cand)
+            shared_x1 = min(line["x1"] for line in cand)
+            overlap = shared_x1 - shared_x0
+            min_len = min(line["x1"] - line["x0"] for line in cand)
+            if evenly_spaced and overlap >= max(width * 0.08, min_len * 0.55):
+                staffs.append(
+                    {
+                        "system": len(staffs) + 1,
+                        "track_count": 1,
+                        "bbox": [shared_x0, cand[0]["y"], shared_x1, cand[-1]["y"]],
+                        "top": cand[0]["y"],
+                        "bottom": cand[-1]["y"],
+                    }
+                )
+                idx += 5
+                continue
+            idx += 1
+        return staffs
 
     @staticmethod
     def _crop_pdf_music_region(image: Image.Image) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
@@ -305,11 +462,12 @@ class SheetMusicAnalyzer:
                 )
                 continue
 
-            if SheetMusicAnalyzer._is_chord(word):
+            normalized_chord = SheetMusicAnalyzer._normalize_chord_token(word)
+            if SheetMusicAnalyzer._is_chord(normalized_chord):
                 items.append(
                     {
                         "type": "chord",
-                        "label": word,
+                        "label": normalized_chord,
                         "bbox": bbox,
                         "page": page_number,
                         "system": None,
@@ -348,7 +506,7 @@ class SheetMusicAnalyzer:
                 nxt = cleaned[index + 1]
                 close_y = abs(current[1] - nxt[1]) <= max((current[3] - current[1]) * 0.5, 6.0)
                 close_x = 0 <= (nxt[0] - current[2]) <= 18.0
-                combined = f"{current[4]}{nxt[4]}"
+                combined = SheetMusicAnalyzer._normalize_chord_token(f"{current[4]}{nxt[4]}")
                 if close_y and close_x and SheetMusicAnalyzer._is_chord(combined):
                     best = (
                         current[0],
@@ -363,15 +521,18 @@ class SheetMusicAnalyzer:
         return merged
 
     @staticmethod
-    def _extract_image_text_items(image_path: str) -> List[Dict[str, Any]]:
-        from ocrmac import ocrmac
+    def _extract_image_text_items(image_bytes: bytes) -> List[Dict[str, Any]]:
+        try:
+            from ocrmac import ocrmac
+        except ImportError:
+            return []
 
-        image = Image.open(image_path).convert("RGB")
+        image = Image.open(BytesIO(image_bytes)).convert("RGB")
         width, height = image.size
         items: List[Dict[str, Any]] = []
         time_candidates: List[Dict[str, Any]] = []
 
-        annotations = ocrmac.OCR(image_path).recognize()
+        annotations = ocrmac.OCR(image).recognize()
         for text, _, bbox in annotations:
             x, y, w, h = bbox
             normalized = SheetMusicAnalyzer._normalize_bbox([x, y, x + w, y + h], width, height)
@@ -391,11 +552,12 @@ class SheetMusicAnalyzer:
                     )
                     continue
 
-                if SheetMusicAnalyzer._is_chord(word):
+                normalized_chord = SheetMusicAnalyzer._normalize_chord_token(word)
+                if SheetMusicAnalyzer._is_chord(normalized_chord):
                     items.append(
                         {
                             "type": "chord",
-                            "label": word,
+                            "label": normalized_chord,
                             "bbox": normalized,
                             "page": 1,
                             "system": None,
@@ -418,30 +580,29 @@ class SheetMusicAnalyzer:
         width: float,
         height: float,
     ) -> List[Dict[str, Any]]:
-        chord_items = [item for item in text_items if item["type"] == "chord"]
-        if chord_items:
-            systems = SheetMusicAnalyzer._detect_pdf_systems_from_chords(chord_items, int(height))
+        systems = SheetMusicAnalyzer._extract_pdf_staff_systems(page, width, height)
+        if systems:
             return [
                 {
-                    "system": index,
+                    "system": system["system"],
                     "track_count": 1,
-                    "bbox": [0.0, y0, width, y1],
+                    "bbox": system["bbox"],
                 }
-                for index, (y0, y1) in enumerate(systems, start=1)
+                for system in systems
             ]
 
-        lines = SheetMusicAnalyzer._extract_vertical_lines_from_page(page, width, height)
-        grouped: Dict[Tuple[int, int], List[Dict[str, float]]] = defaultdict(list)
-        for line in lines:
-            key = (int(round(line["y0"] / 10)), int(round(line["y1"] / 10)))
-            grouped[key].append(line)
-
-        systems = []
-        for index, (_, group_lines) in enumerate(sorted(grouped.items(), key=lambda item: min(line["y0"] for line in item[1])), start=1):
-            y0 = min(line["y0"] for line in group_lines)
-            y1 = max(line["y1"] for line in group_lines)
-            systems.append({"system": index, "track_count": 1, "bbox": [0.0, y0, width, y1]})
-        return systems
+        chord_items = [item for item in text_items if item["type"] == "chord"]
+        if not chord_items:
+            return []
+        ranges = SheetMusicAnalyzer._detect_pdf_systems_from_chords(chord_items, int(height))
+        return [
+            {
+                "system": index,
+                "track_count": 1,
+                "bbox": [0.0, y0, width, y1],
+            }
+            for index, (y0, y1) in enumerate(ranges, start=1)
+        ]
 
     @staticmethod
     def _extract_pdf_barlines(
@@ -451,87 +612,29 @@ class SheetMusicAnalyzer:
         width: float,
         height: float,
     ) -> List[Dict[str, Any]]:
-        lines = SheetMusicAnalyzer._extract_vertical_lines_from_page(page, width, height)
-        items = SheetMusicAnalyzer._build_barline_items_from_lines(lines, page_number, systems, width, height)
-        min_expected = max(4, len(systems) * 2)
-        if len(items) >= min_expected:
-            return items
-
-        raster_items = SheetMusicAnalyzer._extract_raster_barlines_from_pdf_page(page, page_number, systems, width, height)
-        if len(raster_items) > len(items):
-            return raster_items
-        if raster_items:
-            return SheetMusicAnalyzer._merge_barline_items(items + raster_items)
-        return items
-
-    @staticmethod
-    def _build_barline_items_from_lines(
-        lines: List[Dict[str, float]],
-        page_number: int,
-        systems: List[Dict[str, Any]],
-        width: float,
-        height: float,
-    ) -> List[Dict[str, Any]]:
+        lines = SheetMusicAnalyzer._extract_vertical_lines_from_page(page, width, height, systems)
         items: List[Dict[str, Any]] = []
-        normalized_systems = [
-            {
-                "page": page_number,
-                "system": system["system"],
-                "track_count": system.get("track_count", 1),
-                "bbox": SheetMusicAnalyzer._normalize_bbox(system["bbox"], width, height),
-            }
-            for system in systems
-        ]
-        for line in lines:
-            center_y = ((line["y0"] + line["y1"]) / 2) / height
-            matched = SheetMusicAnalyzer._find_system_by_y(center_y, normalized_systems)
-            if matched is not None:
-                system_height = max(0.001, matched["bbox"][3] - matched["bbox"][1])
-                line_height = max(0.0, (line["y1"] - line["y0"]) / height)
-                if line_height < max(0.07, system_height * 0.45):
-                    continue
-            items.append(
-                {
-                    "type": "barline",
-                    "label": "Barline",
-                    "bbox": SheetMusicAnalyzer._normalize_bbox([line["x"], line["y0"], line["x"], line["y1"]], width, height),
-                    "page": page_number,
-                    "system": matched["system"] if matched is not None else None,
-                    "group": (matched["system"] - 1) if matched is not None else None,
-                    "track": None,
-                    "details": None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _extract_raster_barlines_from_pdf_page(
-        page: fitz.Page,
-        page_number: int,
-        systems: List[Dict[str, Any]],
-        width: float,
-        height: float,
-    ) -> List[Dict[str, Any]]:
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
-        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-        binary = SheetMusicAnalyzer._binarize_foreground(image)
-        image_height, image_width = binary.shape
-
-        lines: List[Dict[str, float]] = []
         for system in systems:
-            y0, y1 = system["bbox"][1], system["bbox"][3]
-            raster_y0 = max(0, min(image_height - 1, int((y0 / height) * image_height)))
-            raster_y1 = max(raster_y0 + 1, min(image_height, int((y1 / height) * image_height)))
-            positions = SheetMusicAnalyzer._detect_barlines_in_band(binary[raster_y0:raster_y1, :], image_width)
-            for x in positions:
-                lines.append(
+            x0, top, x1, bottom = system["bbox"]
+            tol = max(1.5, (bottom - top) * 0.18)
+            for line in lines:
+                if line["x"] < x0 or line["x"] > x1:
+                    continue
+                if abs(line["y0"] - top) > tol or abs(line["y1"] - bottom) > tol:
+                    continue
+                items.append(
                     {
-                        "x": (x / image_width) * width,
-                        "y0": y0,
-                        "y1": y1,
+                        "type": "barline",
+                        "label": "Barline",
+                        "bbox": SheetMusicAnalyzer._normalize_bbox([line["x"], top, line["x"], bottom], width, height),
+                        "page": page_number,
+                        "system": system["system"],
+                        "group": system["system"] - 1,
+                        "track": None,
+                        "details": None,
                     }
                 )
-        return SheetMusicAnalyzer._build_barline_items_from_lines(lines, page_number, systems, width, height)
+        return SheetMusicAnalyzer._merge_barline_items(items)
 
     @staticmethod
     def _merge_barline_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -552,112 +655,56 @@ class SheetMusicAnalyzer:
         return merged
 
     @staticmethod
-    def _extract_full_score_with_omr(image_path: str, page_number: int, skip_deskew: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        with SheetMusicAnalyzer.OMR_LOCK:
-            SheetMusicAnalyzer._patch_oemer_runtime()
-            oemer_ete.clear_data()
-            prepared_path = SheetMusicAnalyzer._prepare_omr_source_image(image_path)
-            try:
-                omr_data, systems, width, height = SheetMusicAnalyzer._run_full_omr(prepared_path, skip_deskew=skip_deskew)
-                items: List[Dict[str, Any]] = []
-                items.extend(SheetMusicAnalyzer._serialize_omr_barlines(omr_data["barlines"], page_number, width, height))
-                items.extend(SheetMusicAnalyzer._serialize_omr_clefs(omr_data["clefs"], page_number, width, height))
-                items.extend(SheetMusicAnalyzer._serialize_omr_sfns(omr_data["sfns"], page_number, width, height))
-                items.extend(SheetMusicAnalyzer._serialize_omr_rests(omr_data["rests"], page_number, width, height))
-                items.extend(SheetMusicAnalyzer._serialize_omr_notes(omr_data["notes"], page_number, width, height))
-                normalized_systems = [
-                    {
-                        "page": page_number,
-                        "system": system["system"],
-                        "track_count": system["track_count"],
-                        "bbox": SheetMusicAnalyzer._normalize_bbox(system["bbox"], width, height),
-                    }
-                    for system in systems
-                ]
-                return items, normalized_systems
-            finally:
-                if os.path.exists(prepared_path):
-                    os.remove(prepared_path)
-                oemer_ete.clear_data()
-
-    @staticmethod
-    def _prepare_omr_source_image(image_path: str) -> str:
-        with Image.open(image_path) as source:
-            prepared = SheetMusicAnalyzer._normalize_omr_image(source)
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            prepared.save(handle.name)
-            return handle.name
-
-    @staticmethod
-    def _normalize_omr_image(source: Image.Image) -> Image.Image:
-        rgba = source.convert("RGBA")
-        canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        composed = Image.alpha_composite(canvas, rgba).convert("L")
-
-        grayscale = np.array(composed, dtype=np.uint8)
-        if float(np.median(grayscale)) < 96:
-            grayscale = 255 - grayscale
-
-        grayscale = cv2.normalize(grayscale, None, 0, 255, cv2.NORM_MINMAX)
-        enhanced = ImageOps.autocontrast(Image.fromarray(grayscale), cutoff=1)
-        enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.5, percent=175, threshold=2))
-
-        normalized = np.array(enhanced, dtype=np.uint8)
-        binary = cv2.adaptiveThreshold(
-            normalized,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY,
-            31,
-            11,
-        )
-        blended = cv2.addWeighted(normalized, 0.55, binary, 0.45, 0)
-
-        height, width = blended.shape
-        min_side = min(height, width)
-        if min_side < 1200:
-            scale = 1200 / float(min_side)
-            blended = cv2.resize(
-                blended,
-                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
-                interpolation=cv2.INTER_CUBIC,
-            )
-
-        return Image.fromarray(blended).convert("RGB")
-
-    @staticmethod
-    def _extract_vertical_lines_from_page(page: fitz.Page, width: float, height: float) -> List[Dict[str, float]]:
+    def _extract_vertical_lines_from_page(
+        page: fitz.Page,
+        width: float,
+        height: float,
+        systems: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, float]]:
         try:
             drawings = page.get_drawings()
         except Exception:
             return []
 
+        min_line_height = max(height * 0.03, 18)
+        if systems:
+            staff_heights = [
+                float(system["bbox"][3]) - float(system["bbox"][1])
+                for system in systems
+                if system.get("bbox") and len(system["bbox"]) == 4
+            ]
+            if staff_heights:
+                min_staff_height = min(staff_heights)
+                min_line_height = min(min_line_height, max(min_staff_height * 0.7, 10.0))
+
         lines: List[Dict[str, float]] = []
         for drawing in drawings:
+            line_width = float(drawing.get("width") or 1.0)
             for item in drawing.get("items", []):
                 op = item[0]
                 if op == "l":
                     p1, p2 = item[1], item[2]
                     x0, y0 = float(p1.x), float(p1.y)
                     x1, y1 = float(p2.x), float(p2.y)
-                    if abs(x0 - x1) <= max(width * 0.0025, 1.4) and abs(y1 - y0) >= max(height * 0.03, 18):
+                    if abs(x0 - x1) <= max(width * 0.0025, 1.4) and abs(y1 - y0) >= min_line_height:
                         lines.append({
                             "x": (x0 + x1) / 2,
                             "y0": min(y0, y1),
                             "y1": max(y0, y1),
                             "height": abs(y1 - y0),
+                            "thickness": line_width,
                         })
                 elif op == "re":
                     rect = item[1]
                     rect_width = float(rect.width)
                     rect_height = float(rect.height)
-                    if rect_width <= max(width * 0.004, 2.0) and rect_height >= max(height * 0.03, 18):
+                    if rect_width <= max(width * 0.004, 2.0) and rect_height >= min_line_height:
                         lines.append({
                             "x": float(rect.x0 + rect.x1) / 2,
                             "y0": float(rect.y0),
                             "y1": float(rect.y1),
                             "height": rect_height,
+                            "thickness": max(rect_width, line_width),
                         })
         return SheetMusicAnalyzer._merge_vertical_lines(lines, width)
 
@@ -665,7 +712,7 @@ class SheetMusicAnalyzer:
     def _merge_vertical_lines(lines: List[Dict[str, float]], width: float) -> List[Dict[str, float]]:
         if not lines:
             return []
-        sorted_lines = sorted(lines, key=lambda item: (item["y0"], item["x"]))
+        sorted_lines = sorted(lines, key=lambda item: (item["x"], item["y0"]))
         merged = [sorted_lines[0].copy()]
         tolerance = max(width * 0.003, 2.0)
 
@@ -678,6 +725,7 @@ class SheetMusicAnalyzer:
                 current["y0"] = min(current["y0"], line["y0"])
                 current["y1"] = max(current["y1"], line["y1"])
                 current["height"] = current["y1"] - current["y0"]
+                current["thickness"] = max(current["thickness"], line["thickness"])
             else:
                 merged.append(line.copy())
         return merged
@@ -770,377 +818,62 @@ class SheetMusicAnalyzer:
         return systems
 
     @staticmethod
-    def _binarize_foreground(image: Image.Image) -> np.ndarray:
-        gray = np.array(image.convert("L"), dtype=np.uint8)
-        if float(gray.mean()) >= 127:
-            threshold = int(np.percentile(gray, 42))
-            return gray <= threshold
-        threshold = int(np.percentile(gray, 68))
-        return gray >= threshold
-
-    @staticmethod
-    def _detect_barlines_in_band(band_binary: np.ndarray, page_width: int) -> List[int]:
-        band_height, band_width = band_binary.shape
-        continuity = np.zeros(band_width, dtype=int)
-        coverage = np.zeros(band_width, dtype=int)
-
-        for x in range(band_width):
-            column = band_binary[:, x]
-            coverage[x] = int(column.sum())
-            run = 0
-            best = 0
-            for value in column:
-                if value:
-                    run += 1
-                    best = max(best, run)
-                else:
-                    run = 0
-            continuity[x] = best
-
-        run_threshold = max(int(band_height * 0.16), 8)
-        coverage_threshold = max(int(band_height * 0.58), 18)
-        candidate_cols = np.where((continuity >= run_threshold) & (coverage >= coverage_threshold))[0].tolist()
-        if not candidate_cols:
-            return []
-
-        groups = [[candidate_cols[0]]]
-        for col in candidate_cols[1:]:
-            if col - groups[-1][-1] <= 2:
-                groups[-1].append(col)
-            else:
-                groups.append([col])
-
-        positions: List[int] = []
-        max_width = max(12, int(page_width * 0.016))
-        for group in groups:
-            if not group:
-                continue
-            group_width = group[-1] - group[0] + 1
-            if group_width > max_width:
-                continue
-            positions.append(int((group[0] + group[-1]) / 2))
-        return positions
-
-    @staticmethod
-    def _run_full_omr(image_path: str, skip_deskew: bool = False) -> Tuple[Dict[str, List[Any]], List[Dict[str, Any]], int, int]:
-        staff, symbols, stems_rests, notehead, clefs_keys = oemer_ete.generate_pred(image_path, use_tf=False)
-
-        image = cv2.imread(image_path)
-        image = cv2.resize(image, (staff.shape[1], staff.shape[0]))
-
-        if not skip_deskew:
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", RuntimeWarning)
-                    coords_x, coords_y = estimate_coords(staff)
-                if not np.isfinite(coords_x).all() or not np.isfinite(coords_y).all():
-                    raise ValueError("Non-finite dewarp coordinates")
-
-                staff = dewarp(staff, coords_x, coords_y)
-                symbols = dewarp(symbols, coords_x, coords_y)
-                stems_rests = dewarp(stems_rests, coords_x, coords_y)
-                notehead = dewarp(notehead, coords_x, coords_y)
-                clefs_keys = dewarp(clefs_keys, coords_x, coords_y)
-                for channel in range(image.shape[2]):
-                    image[..., channel] = dewarp(image[..., channel], coords_x, coords_y)
-            except Exception:
-                # Some PDF pages fail to produce stable deskew coordinates.
-                # In that case continue with the raw predictions instead of dropping the page.
-                pass
-
-        combined_symbols = symbols + stems_rests + clefs_keys
-        combined_symbols[combined_symbols > 1] = 1
-
-        oemer_layers.register_layer("stems_rests_pred", stems_rests)
-        oemer_layers.register_layer("clefs_keys_pred", clefs_keys)
-        oemer_layers.register_layer("notehead_pred", notehead)
-        oemer_layers.register_layer("symbols_pred", combined_symbols)
-        oemer_layers.register_layer("staff_pred", staff)
-        oemer_layers.register_layer("original_image", image)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            staffs, zones = staff_extract()
-        oemer_layers.register_layer("staffs", staffs)
-        oemer_layers.register_layer("zones", zones)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            notes = note_extract()
-        oemer_layers.register_layer("notes", np.array(notes))
-        oemer_layers.register_layer("note_id", np.zeros(combined_symbols.shape, dtype=int) - 1)
-        oemer_ete.register_note_id()
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            groups, group_map = group_extract()
-        oemer_layers.register_layer("note_groups", np.array(groups))
-        oemer_layers.register_layer("group_map", group_map)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            barlines, clefs, sfns, rests = symbol_extract()
-        oemer_layers.register_layer("barlines", np.array(barlines))
-        oemer_layers.register_layer("clefs", np.array(clefs))
-        oemer_layers.register_layer("sfns", np.array(sfns))
-        oemer_layers.register_layer("rests", np.array(rests))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            rhythm_extract()
-
-        notes = np.asarray(oemer_layers.get_layer("notes"), dtype=object).reshape(-1).tolist()
-        systems = SheetMusicAnalyzer._collect_systems(np.asarray(staffs, dtype=object).reshape(-1).tolist())
-        if not systems:
-            systems = SheetMusicAnalyzer._infer_systems_from_omr_items(
-                [*notes, *list(barlines), *list(clefs), *list(sfns), *list(rests)]
-            )
-
-        return {
-            "barlines": list(barlines),
-            "clefs": list(clefs),
-            "sfns": list(sfns),
-            "rests": list(rests),
-            "notes": notes,
-        }, systems, int(image.shape[1]), int(image.shape[0])
-
-    @staticmethod
-    def _serialize_omr_barlines(barlines: List[Any], page_number: int, width: int, height: int) -> List[Dict[str, Any]]:
-        items = []
-        for barline in barlines:
-            items.append(
-                {
-                    "type": "barline",
-                    "label": "Barline",
-                    "bbox": SheetMusicAnalyzer._normalize_bbox(barline.bbox, width, height),
-                    "page": page_number,
-                    "system": int(barline.group) + 1 if getattr(barline, "group", None) is not None else None,
-                    "group": int(barline.group) if getattr(barline, "group", None) is not None else None,
-                    "track": None,
-                    "details": None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _serialize_omr_clefs(clefs: List[Any], page_number: int, width: int, height: int) -> List[Dict[str, Any]]:
-        items = []
-        for clef in clefs:
-            items.append(
-                {
-                    "type": "clef",
-                    "label": SheetMusicAnalyzer._enum_name(getattr(clef, "label", None)),
-                    "bbox": SheetMusicAnalyzer._normalize_bbox(clef.bbox, width, height),
-                    "page": page_number,
-                    "system": int(clef.group) + 1 if getattr(clef, "group", None) is not None else None,
-                    "group": int(clef.group) if getattr(clef, "group", None) is not None else None,
-                    "track": getattr(clef, "track", None),
-                    "details": None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _serialize_omr_sfns(sfns: List[Any], page_number: int, width: int, height: int) -> List[Dict[str, Any]]:
-        items = []
-        for sfn in sfns:
-            details = SheetMusicAnalyzer._stringify_details(
-                note_id=getattr(sfn, "note_id", None),
-                is_key=getattr(sfn, "is_key", None),
-            )
-            items.append(
-                {
-                    "type": "key_signature" if getattr(sfn, "is_key", False) else "accidental",
-                    "label": SheetMusicAnalyzer._enum_name(getattr(sfn, "label", None)),
-                    "bbox": SheetMusicAnalyzer._normalize_bbox(sfn.bbox, width, height),
-                    "page": page_number,
-                    "system": int(sfn.group) + 1 if getattr(sfn, "group", None) is not None else None,
-                    "group": int(sfn.group) if getattr(sfn, "group", None) is not None else None,
-                    "track": getattr(sfn, "track", None),
-                    "details": details or None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _serialize_omr_rests(rests: List[Any], page_number: int, width: int, height: int) -> List[Dict[str, Any]]:
-        items = []
-        for rest in rests:
-            details = SheetMusicAnalyzer._stringify_details(has_dot=getattr(rest, "has_dot", None))
-            items.append(
-                {
-                    "type": "rest",
-                    "label": SheetMusicAnalyzer._enum_name(getattr(rest, "label", None)),
-                    "bbox": SheetMusicAnalyzer._normalize_bbox(rest.bbox, width, height),
-                    "page": page_number,
-                    "system": int(rest.group) + 1 if getattr(rest, "group", None) is not None else None,
-                    "group": int(rest.group) if getattr(rest, "group", None) is not None else None,
-                    "track": getattr(rest, "track", None),
-                    "details": details or None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _serialize_omr_notes(notes: List[Any], page_number: int, width: int, height: int) -> List[Dict[str, Any]]:
-        items = []
-        for note in notes:
-            if getattr(note, "invalid", False) or getattr(note, "bbox", None) is None:
-                continue
-            details = SheetMusicAnalyzer._stringify_details(
-                pitch=getattr(note, "pitch", None),
-                has_dot=getattr(note, "has_dot", None),
-                stem_up=getattr(note, "stem_up", None),
-                stem_right=getattr(note, "stem_right", None),
-                staff_line_pos=getattr(note, "staff_line_pos", None),
-                note_group_id=getattr(note, "note_group_id", None),
-                accidental=SheetMusicAnalyzer._enum_name(getattr(note, "sfn", None)),
-            )
-            items.append(
-                {
-                    "type": "note",
-                    "label": SheetMusicAnalyzer._enum_name(getattr(note, "label", None)),
-                    "bbox": SheetMusicAnalyzer._normalize_bbox(note.bbox, width, height),
-                    "page": page_number,
-                    "system": int(note.group) + 1 if getattr(note, "group", None) is not None else None,
-                    "group": int(note.group) if getattr(note, "group", None) is not None else None,
-                    "track": getattr(note, "track", None),
-                    "details": details or None,
-                }
-            )
-        return items
-
-    @staticmethod
-    def _stringify_details(**kwargs: Any) -> Dict[str, str]:
-        details = {}
-        for key, value in kwargs.items():
-            if value is None:
-                continue
-            details[key] = str(value)
-        return details
-
-    @staticmethod
-    def _enum_name(value: Any) -> str:
-        if value is None:
-            return "Unknown"
-        return getattr(value, "name", str(value))
-
-    @staticmethod
-    def _patch_oemer_runtime() -> None:
-        oemer_ete.inference = SheetMusicAnalyzer._cpu_inference
-        oemer_inference.inference = SheetMusicAnalyzer._cpu_inference
-
-    @staticmethod
-    def _cpu_inference(
-        model_path: str,
-        img_path: str,
-        step_size: int = 128,
-        batch_size: int = 16,
-        manual_th=None,
-        use_tf: bool = False,
-    ):
-        onnx_path = os.path.join(model_path, "model.onnx")
-        with open(os.path.join(model_path, "metadata.pkl"), "rb") as handle:
-            metadata = pickle.load(handle)
-        session = rt.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
-        output_names = metadata["output_names"]
-        input_shape = metadata["input_shape"]
-        output_shape = metadata["output_shape"]
-
-        image = cv2.imread(img_path)
-        image = Image.fromarray(image).convert("RGB")
-        image = np.array(resize_image(image))
-        win_size = input_shape[1]
-        data = []
-
-        for y in range(0, image.shape[0], step_size):
-            if y + win_size > image.shape[0]:
-                y = image.shape[0] - win_size
-            for x in range(0, image.shape[1], step_size):
-                if x + win_size > image.shape[1]:
-                    x = image.shape[1] - win_size
-                data.append(image[y:y + win_size, x:x + win_size])
-
-        predictions = []
-        for idx in range(0, len(data), batch_size):
-            batch = np.array(data[idx:idx + batch_size])
-            predictions.append(session.run(output_names, {"input": batch})[0])
-
-        merged_shape = image.shape[:2] + (output_shape[-1],)
-        out = np.zeros(merged_shape, dtype=np.float32)
-        mask = np.zeros(merged_shape, dtype=np.float32)
-        hop_index = 0
-
-        for y in range(0, image.shape[0], step_size):
-            if y + win_size > image.shape[0]:
-                y = image.shape[0] - win_size
-            for x in range(0, image.shape[1], step_size):
-                if x + win_size > image.shape[1]:
-                    x = image.shape[1] - win_size
-                batch_index = hop_index // batch_size
-                remainder = hop_index % batch_size
-                hop = predictions[batch_index][remainder]
-                out[y:y + win_size, x:x + win_size] += hop
-                mask[y:y + win_size, x:x + win_size] += 1
-                hop_index += 1
-
-        out /= mask
-        if manual_th is None:
-            class_map = np.argmax(out, axis=-1)
-        else:
-            class_map = np.zeros(out.shape[:2] + (len(manual_th),))
-            for idx, threshold in enumerate(manual_th):
-                class_map[..., idx] = np.where(out[..., idx + 1] > threshold, 1, 0)
-        return class_map, out
-
-    @staticmethod
     def _collect_systems(staffs: Iterable[Any]) -> List[Dict[str, Any]]:
-        grouped: Dict[int, List[Any]] = defaultdict(list)
-        for staff in staffs:
-            grouped[int(getattr(staff, "group", 0))].append(staff)
-
+        staffs = list(staffs)
         systems: List[Dict[str, Any]] = []
-        for group, group_staffs in sorted(grouped.items()):
-            x0 = min(float(staff.x_left) for staff in group_staffs)
-            y0 = min(float(staff.y_upper) for staff in group_staffs)
-            x1 = max(float(staff.x_right) for staff in group_staffs)
-            y1 = max(float(staff.y_lower) for staff in group_staffs)
+        ordered_staffs = sorted(
+            staffs,
+            key=lambda staff: (
+                float(getattr(staff, "y_upper", 0.0)),
+                float(getattr(staff, "x_left", 0.0)),
+            ),
+        )
+        for index, staff in enumerate(ordered_staffs, start=1):
             systems.append(
                 {
-                    "system": group + 1,
-                    "track_count": len(group_staffs),
-                    "bbox": [x0, y0, x1, y1],
+                    "system": index,
+                    "track_count": 1,
+                    "bbox": [
+                        float(getattr(staff, "x_left", 0.0)),
+                        float(getattr(staff, "y_upper", 0.0)),
+                        float(getattr(staff, "x_right", 0.0)),
+                        float(getattr(staff, "y_lower", 0.0)),
+                    ],
+                    "track": getattr(staff, "track", None),
+                    "source_group": getattr(staff, "group", None),
                 }
             )
         return systems
 
     @staticmethod
     def _infer_systems_from_omr_items(items: Iterable[Any]) -> List[Dict[str, Any]]:
-        grouped: Dict[int, List[Any]] = defaultdict(list)
+        grouped: Dict[Tuple[int, int], List[Any]] = defaultdict(list)
         for item in items:
             bbox = getattr(item, "bbox", None)
             if bbox is None:
                 continue
             group = int(getattr(item, "group", 0) or 0)
-            grouped[group].append(item)
+            track = int(getattr(item, "track", -1) if getattr(item, "track", None) is not None else -1)
+            grouped[(group, track)].append(item)
 
         systems: List[Dict[str, Any]] = []
-        for group, group_items in sorted(grouped.items()):
+        for index, ((group, track), group_items) in enumerate(
+            sorted(grouped.items(), key=lambda item: min(float(inst.bbox[1]) for inst in item[1])),
+            start=1,
+        ):
             if not group_items:
                 continue
             x0 = min(float(item.bbox[0]) for item in group_items)
             y0 = min(float(item.bbox[1]) for item in group_items)
             x1 = max(float(item.bbox[2]) for item in group_items)
             y1 = max(float(item.bbox[3]) for item in group_items)
-            track_count = len({
-                int(track)
-                for track in (getattr(item, "track", None) for item in group_items)
-                if track is not None
-            }) or 1
             systems.append(
                 {
-                    "system": group + 1,
-                    "track_count": track_count,
+                    "system": index,
+                    "track_count": 1,
                     "bbox": [x0, y0, x1, y1],
+                    "track": None if track < 0 else track,
+                    "source_group": group,
                 }
             )
         return systems
@@ -1155,6 +888,8 @@ class SheetMusicAnalyzer:
             if system is not None:
                 item["system"] = system["system"]
                 item["group"] = system["system"] - 1
+                if system.get("track") is not None and item["type"] in {"clef", "note", "rest", "accidental", "key_signature"}:
+                    item["track"] = system["track"]
 
         items.sort(
             key=lambda item: (
@@ -1193,6 +928,15 @@ class SheetMusicAnalyzer:
         return normalized
 
     @staticmethod
+    def _normalize_chord_token(word: str) -> str:
+        normalized = word.strip()
+        normalized = normalized.replace("♭", "b").replace("♯", "#")
+        normalized = normalized.replace("△", "maj").replace("Δ", "maj")
+        normalized = normalized.replace("−", "-").replace("–", "-").replace("—", "-")
+        normalized = re.sub(r"^([A-G][b#]?)-(?=[A-Za-z0-9(])", r"\1m", normalized)
+        return normalized
+
+    @staticmethod
     def _is_chord(word: str) -> bool:
         return bool(word) and word not in SheetMusicAnalyzer.NON_CHORD_MARKINGS and bool(SheetMusicAnalyzer.CHORD_PATTERN.match(word))
 
@@ -1217,6 +961,144 @@ class SheetMusicAnalyzer:
         return min(pool, key=lambda item: (item["bbox"][0] + item["bbox"][1], item["bbox"][1], item["bbox"][0]))
 
     @staticmethod
+    def _ensure_time_signatures(
+        items: List[Dict[str, Any]],
+        systems: List[Dict[str, Any]],
+        prefer_omr: bool = False,
+    ) -> List[Dict[str, Any]]:
+        inferred = SheetMusicAnalyzer._infer_time_signatures_from_omr(items, systems)
+
+        if prefer_omr and inferred:
+            non_time_items = [item for item in items if item["type"] != "time_signature"]
+            enriched = non_time_items + inferred
+        else:
+            has_existing = any(item["type"] == "time_signature" for item in items)
+            if has_existing or not inferred:
+                return items
+            enriched = list(items) + inferred
+
+        enriched.sort(
+            key=lambda item: (
+                item["page"],
+                item.get("system") or 0,
+                item["bbox"][1],
+                item["bbox"][0],
+                SheetMusicAnalyzer.TYPE_PRIORITY.get(item["type"], 99),
+            )
+        )
+        return enriched
+
+    @staticmethod
+    def _infer_time_signatures_from_omr(items: List[Dict[str, Any]], systems: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        inferred: List[Dict[str, Any]] = []
+        for system in systems:
+            page = system.get("page")
+            system_no = system.get("system")
+            system_items = [
+                item for item in items
+                if item.get("page") == page and item.get("system") == system_no
+            ]
+            label = SheetMusicAnalyzer._infer_system_time_signature(system, system_items, items)
+            if not label:
+                continue
+
+            x0, y0, x1, y1 = system["bbox"]
+            width = max(0.04, min(0.1, (x1 - x0) * 0.12))
+            inferred.append(
+                {
+                    "type": "time_signature",
+                    "label": label,
+                    "bbox": [x0, y0, min(x1, x0 + width), y1],
+                    "page": page,
+                    "system": system_no,
+                    "group": system_no - 1 if system_no is not None else None,
+                    "track": system.get("track"),
+                    "details": {"source": "omr_inferred"},
+                }
+            )
+        return inferred
+
+    @staticmethod
+    def _infer_system_time_signature(
+        system: Dict[str, Any],
+        system_items: List[Dict[str, Any]],
+        all_items: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        rhythmic_items = []
+        for item in system_items:
+            if item["type"] not in {"note", "rest"}:
+                continue
+            beat_value = SheetMusicAnalyzer._item_beat_value(item)
+            if beat_value is None:
+                continue
+            center_x = (item["bbox"][0] + item["bbox"][2]) / 2
+            rhythmic_items.append((center_x, beat_value, item["type"], str(item.get("label") or "").upper()))
+
+        if len(rhythmic_items) < 2:
+            return None
+        rhythmic_items.sort(key=lambda entry: entry[0])
+
+        x0, y0, x1, y1 = system["bbox"]
+        bar_positions = sorted(
+            {
+                round((item["bbox"][0] + item["bbox"][2]) / 2, 4)
+                for item in all_items
+                if item["page"] == system.get("page")
+                and item["type"] == "barline"
+                and item["bbox"][1] <= y1
+                and item["bbox"][3] >= y0
+                and x0 <= ((item["bbox"][0] + item["bbox"][2]) / 2) <= x1
+            }
+        )
+
+        boundaries = [x0]
+        boundaries.extend(bar_positions)
+        boundaries.append(x1)
+        boundaries = SheetMusicAnalyzer._normalize_boundaries(boundaries, x0, x1)
+
+        measure_beats: List[float] = []
+        if len(boundaries) >= 3:
+            for left, right in zip(boundaries, boundaries[1:]):
+                if right - left < 0.03:
+                    continue
+                total = sum(
+                    beat for center, beat, _, _ in rhythmic_items
+                    if left <= center <= right
+                )
+                if total > 0.25:
+                    measure_beats.append(total)
+
+        if not measure_beats:
+            total = sum(beat for _, beat, _, _ in rhythmic_items)
+            if total <= 0.25:
+                return None
+            measure_beats.append(total)
+
+        target = float(np.median(measure_beats))
+        eighth_like = sum(1 for _, _, _, label in rhythmic_items if label in {"EIGHTH", "SIXTEENTH", "THIRTY_SECOND", "SIXTY_FOURTH", "TRIPLET"})
+        quarter_like = sum(1 for _, _, _, label in rhythmic_items if label in {"QUARTER", "HALF", "WHOLE", "HALF_OR_WHOLE"})
+
+        candidates = [
+            ("4/4", 4.0),
+            ("3/4", 3.0),
+            ("2/4", 2.0),
+            ("6/8", 3.0 if eighth_like > quarter_like else 3.2),
+            ("12/8", 6.0 if eighth_like > quarter_like else 6.4),
+        ]
+        best_label = None
+        best_diff = None
+        for label, beats in candidates:
+            diff = abs(target - beats)
+            if best_diff is None or diff < best_diff:
+                best_label = label
+                best_diff = diff
+
+        if best_diff is None or best_diff > 1.0:
+            rounded = max(1, int(round(target)))
+            best_label = f"{rounded}/4"
+        return best_label
+
+    @staticmethod
     def _tokenize_text_chunk(text: str) -> List[str]:
         tokens = []
         for raw in re.split(r"\s+", text.strip()):
@@ -1239,13 +1121,27 @@ class SheetMusicAnalyzer:
         for (page, system_no), system in sorted(grouped_systems.items()):
             system_items = [item for item in items if item["page"] == page and item.get("system") == system_no]
             chords = [item for item in system_items if item["type"] == "chord"]
-            barlines = [item for item in system_items if item["type"] == "barline"]
+            barlines = [
+                item
+                for item in items
+                if item["page"] == page
+                and item["type"] == "barline"
+                and item["bbox"][1] <= system["bbox"][3]
+                and item["bbox"][3] >= system["bbox"][1]
+            ]
             time_signatures = [item for item in system_items if item["type"] == "time_signature"]
 
-            if not chords and not barlines:
+            rhythmic_boundaries = SheetMusicAnalyzer._derive_rhythm_boundaries(system, system_items, time_signatures)
+            if not chords and not barlines and not rhythmic_boundaries:
                 continue
 
-            normalized_boundaries = SheetMusicAnalyzer._derive_measure_boundaries(system, barlines, chords)
+            normalized_boundaries = SheetMusicAnalyzer._derive_measure_boundaries(
+                system,
+                barlines,
+                chords,
+                system_items,
+                time_signatures,
+            )
             if len(normalized_boundaries) < 2:
                 continue
 
@@ -1277,6 +1173,8 @@ class SheetMusicAnalyzer:
         system: Dict[str, Any],
         barlines: List[Dict[str, Any]],
         chords: List[Dict[str, Any]],
+        system_items: List[Dict[str, Any]],
+        time_signatures: List[Dict[str, Any]],
     ) -> List[float]:
         system_left = float(system["bbox"][0])
         system_right = float(system["bbox"][2])
@@ -1296,8 +1194,14 @@ class SheetMusicAnalyzer:
             left_edge = max(system_left, min(left_edge, bar_positions[0]))
             right_edge = min(system_right, max(right_edge, bar_positions[-1]))
 
+        rhythm_boundaries = SheetMusicAnalyzer._derive_rhythm_boundaries(system, system_items, time_signatures)
         if len(bar_positions) >= 3:
-            return SheetMusicAnalyzer._normalize_boundaries([left_edge, *bar_positions, right_edge], left_edge, right_edge)
+            return SheetMusicAnalyzer._merge_boundary_candidates(
+                [left_edge, *bar_positions, right_edge],
+                rhythm_boundaries,
+                left_edge,
+                right_edge,
+            )
 
         if chord_centers:
             groups = SheetMusicAnalyzer._group_chords_for_measures(chord_centers)
@@ -1305,9 +1209,135 @@ class SheetMusicAnalyzer:
             for current, nxt in zip(groups, groups[1:]):
                 boundaries.append((current[-1] + nxt[0]) / 2)
             boundaries.append(right_edge)
-            return SheetMusicAnalyzer._normalize_boundaries(boundaries, left_edge, right_edge)
+            return SheetMusicAnalyzer._merge_boundary_candidates(boundaries, rhythm_boundaries, left_edge, right_edge)
 
-        return SheetMusicAnalyzer._normalize_boundaries([left_edge, right_edge], left_edge, right_edge)
+        return SheetMusicAnalyzer._merge_boundary_candidates([left_edge, right_edge], rhythm_boundaries, left_edge, right_edge)
+
+    @staticmethod
+    def _derive_rhythm_boundaries(
+        system: Dict[str, Any],
+        system_items: List[Dict[str, Any]],
+        time_signatures: List[Dict[str, Any]],
+    ) -> List[float]:
+        beats_per_measure = SheetMusicAnalyzer._beats_per_measure(time_signatures)
+        if beats_per_measure is None:
+            return []
+
+        rhythmic_items = []
+        for item in system_items:
+            if item["type"] not in {"note", "rest"}:
+                continue
+            beat_value = SheetMusicAnalyzer._item_beat_value(item)
+            if beat_value is None:
+                continue
+            center_x = (item["bbox"][0] + item["bbox"][2]) / 2
+            rhythmic_items.append((center_x, beat_value))
+
+        if len(rhythmic_items) < 2:
+            return []
+
+        rhythmic_items.sort(key=lambda item: item[0])
+        tolerance = max(0.008, (float(system["bbox"][2]) - float(system["bbox"][0])) * 0.015)
+
+        grouped: List[List[Tuple[float, float]]] = [[rhythmic_items[0]]]
+        for center_x, beat_value in rhythmic_items[1:]:
+            if abs(center_x - grouped[-1][-1][0]) <= tolerance:
+                grouped[-1].append((center_x, beat_value))
+            else:
+                grouped.append([(center_x, beat_value)])
+
+        events = [
+            (
+                sum(center for center, _ in group) / len(group),
+                max(value for _, value in group),
+            )
+            for group in grouped
+        ]
+        if len(events) < 2:
+            return []
+
+        boundaries: List[float] = []
+        accumulated = 0.0
+        threshold = max(0.2, beats_per_measure * 0.12)
+        for idx, (center_x, beat_value) in enumerate(events[:-1]):
+            accumulated += beat_value
+            next_center = events[idx + 1][0]
+            if accumulated + threshold < beats_per_measure:
+                continue
+            if abs(accumulated - beats_per_measure) <= threshold or accumulated >= beats_per_measure:
+                boundaries.append((center_x + next_center) / 2)
+                accumulated = 0.0
+
+        return boundaries
+
+    @staticmethod
+    def _beats_per_measure(time_signatures: List[Dict[str, Any]]) -> Optional[float]:
+        if not time_signatures:
+            return None
+        label = time_signatures[0].get("label")
+        if not label:
+            return None
+        match = re.search(r"(\d+)\s*/\s*(\d+)", label)
+        if not match:
+            return None
+        numerator = int(match.group(1))
+        denominator = int(match.group(2))
+        if denominator <= 0:
+            return None
+        return numerator * (4.0 / denominator)
+
+    @staticmethod
+    def _item_beat_value(item: Dict[str, Any]) -> Optional[float]:
+        note_values = {
+            "WHOLE": 4.0,
+            "HALF": 2.0,
+            "HALF_OR_WHOLE": 2.0,
+            "QUARTER": 1.0,
+            "EIGHTH": 0.5,
+            "SIXTEENTH": 0.25,
+            "THIRTY_SECOND": 0.125,
+            "SIXTY_FOURTH": 0.0625,
+            "TRIPLET": 1.0 / 3.0,
+        }
+        rest_values = {
+            "WHOLE": 4.0,
+            "WHOLE_HALF": 2.0,
+            "HALF": 2.0,
+            "QUARTER": 1.0,
+            "EIGHTH": 0.5,
+            "SIXTEENTH": 0.25,
+            "THIRTY_SECOND": 0.125,
+            "SIXTY_FOURTH": 0.0625,
+        }
+        label = str(item.get("label") or "").upper()
+        if item["type"] == "note":
+            value = note_values.get(label)
+        elif item["type"] == "rest":
+            value = rest_values.get(label)
+        else:
+            value = None
+        if value is None:
+            return None
+
+        details = item.get("details") or {}
+        has_dot = str(details.get("has_dot", "")).lower() == "true"
+        if has_dot:
+            value *= 1.5
+        return value
+
+    @staticmethod
+    def _merge_boundary_candidates(
+        base_boundaries: List[float],
+        extra_boundaries: List[float],
+        left_edge: float,
+        right_edge: float,
+    ) -> List[float]:
+        merged = list(base_boundaries)
+        for boundary in extra_boundaries:
+            if any(abs(boundary - current) <= 0.045 for current in merged):
+                continue
+            merged.append(boundary)
+        return SheetMusicAnalyzer._normalize_boundaries(merged, left_edge, right_edge)
 
     @staticmethod
     def _group_chords_for_measures(chord_centers: List[float]) -> List[List[float]]:
