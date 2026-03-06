@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ko">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sheet Music AI Analyzer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&family=Outfit:wght@500;700&display=swap"
+        rel="stylesheet">
+    <link rel="stylesheet" href="style.css?v=5">
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <h1>Sheet Music <span>AI</span> Analyzer</h1>
+            <p>검출된 오버레이를 원본 악보 위에 표시하고, 마우스를 올리면 항목 설명을 보여줍니다.</p>
+            <div id="metadata-header" class="metadata-bar hidden">
+                <div id="metadata-list" class="metadata-grid"></div>
+            </div>
+        </header>
+
+        <main>
+            <div id="drop-zone" class="upload-area">
+                <div class="upload-icon">📄</div>
+                <p>파일을 드래그하거나 클릭해 업로드하세요</p>
+                <span>PDF, PNG, JPG 지원</span>
+                <input type="file" id="file-input" class="hidden" accept=".pdf,image/*">
+            </div>
+
+            <div id="status-container" class="hidden">
+                <div class="loader"></div>
+                <p id="status-text">분석 중...</p>
+                <div class="status-metrics">
+                    <span id="elapsed-text">경과 00:00</span>
+                    <span id="estimate-text">예상 --:--</span>
+                </div>
+            </div>
+
+            <div id="preview-container" class="hidden">
+                <section class="sheet-stage">
+                    <div class="stage-head">
+                        <h2>원본 악보</h2>
+                    </div>
+                    <div id="pdf-view-container" class="preview-wrapper"></div>
+                </section>
+
+                <section class="sheet-stage">
+                    <div class="stage-head">
+                        <h2>시스템별 마디 · 코드 · 박자</h2>
+                    </div>
+                    <div id="segmented-view" class="analysis-grid"></div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+    <script src="app.js?v=6"></script>
+</body>
+
+</html>
