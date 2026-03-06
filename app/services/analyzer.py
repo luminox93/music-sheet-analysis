@@ -3,6 +3,7 @@ import pickle
 import re
 import tempfile
 import threading
+import warnings
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -10,7 +11,7 @@ import cv2
 import fitz
 import numpy as np
 import onnxruntime as rt
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 if not hasattr(np, "int"):
@@ -18,6 +19,7 @@ if not hasattr(np, "int"):
 
 from oemer import ete as oemer_ete
 from oemer import layers as oemer_layers
+from oemer import inference as oemer_inference
 from oemer.dewarp import dewarp, estimate_coords
 from oemer.inference import resize_image
 from oemer.note_group_extraction import extract as group_extract
@@ -73,12 +75,84 @@ class SheetMusicAnalyzer:
         return items, metadata, systems, measures
 
     @staticmethod
+    def extract_omr_from_pdf(pdf_path: str):
+        items: List[Dict[str, Any]] = []
+        systems: List[Dict[str, Any]] = []
+
+        doc = fitz.open(pdf_path)
+        try:
+            for page_index, page in enumerate(doc):
+                page_number = page_index + 1
+                try:
+                    page_items, page_systems = SheetMusicAnalyzer._extract_full_score_from_pdf_page(page, page_number)
+                except Exception:
+                    continue
+                items.extend(page_items)
+                systems.extend(page_systems)
+        finally:
+            doc.close()
+
+        measures = SheetMusicAnalyzer._build_measures(items, systems)
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR")
+        return items, metadata, systems, measures
+
+    @staticmethod
+    def extract_preview_from_pdf(pdf_path: str):
+        items: List[Dict[str, Any]] = []
+        systems: List[Dict[str, Any]] = []
+
+        doc = fitz.open(pdf_path)
+        try:
+            for page_index, page in enumerate(doc):
+                page_number = page_index + 1
+                page_items, page_systems = SheetMusicAnalyzer._extract_pdf_page_text_only(page, page_number)
+                items.extend(page_items)
+                systems.extend(page_systems)
+        finally:
+            doc.close()
+
+        measures: List[Dict[str, Any]] = []
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="PDF Text Preview")
+        return items, metadata, systems, measures
+
+    @staticmethod
     def extract_text_from_image(image_path: str):
         omr_items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(image_path, 1)
         text_items = SheetMusicAnalyzer._extract_image_text_items(image_path)
         items = SheetMusicAnalyzer._assign_items_to_systems(text_items + omr_items, systems)
         measures = SheetMusicAnalyzer._build_measures(items, systems)
         metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR + Text")
+        return items, metadata, systems, measures
+
+    @staticmethod
+    def extract_omr_from_image(image_path: str):
+        items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(image_path, 1)
+        measures = SheetMusicAnalyzer._build_measures(items, systems)
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="Full OMR")
+        return items, metadata, systems, measures
+
+    @staticmethod
+    def extract_preview_from_image(image_path: str):
+        with Image.open(image_path) as image:
+            width, height = image.size
+
+        text_items = SheetMusicAnalyzer._extract_image_text_items(image_path)
+        system_ranges = SheetMusicAnalyzer._detect_systems_from_chords(
+            [item for item in text_items if item["type"] == "chord"],
+            int(height),
+        )
+        systems = [
+            {
+                "page": 1,
+                "system": index,
+                "track_count": 1,
+                "bbox": SheetMusicAnalyzer._normalize_bbox([0.0, y0, float(width), y1], float(width), float(height)),
+            }
+            for index, (y0, y1) in enumerate(system_ranges, start=1)
+        ]
+        items = SheetMusicAnalyzer._assign_items_to_systems(text_items, systems)
+        measures: List[Dict[str, Any]] = []
+        metadata = SheetMusicAnalyzer._build_summary_metadata(items, systems, engine="OCR Preview")
         return items, metadata, systems, measures
 
     @staticmethod
@@ -137,15 +211,73 @@ class SheetMusicAnalyzer:
 
     @staticmethod
     def _extract_full_score_from_pdf_page(page: fitz.Page, page_number: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False)
         image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+        cropped_image, crop_box = SheetMusicAnalyzer._crop_pdf_music_region(image)
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            image.save(handle.name)
+            cropped_image.save(handle.name)
             temp_path = handle.name
         try:
-            return SheetMusicAnalyzer._extract_full_score_with_omr(temp_path, page_number)
+            items, systems = SheetMusicAnalyzer._extract_full_score_with_omr(temp_path, page_number, skip_deskew=True)
+            return (
+                SheetMusicAnalyzer._remap_page_payload(items, crop_box, image.size),
+                SheetMusicAnalyzer._remap_page_payload(systems, crop_box, image.size),
+            )
         finally:
             os.remove(temp_path)
+
+    @staticmethod
+    def _crop_pdf_music_region(image: Image.Image) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
+        width, height = image.size
+        gray = np.array(image.convert("L"), dtype=np.uint8)
+        dark = gray < 220
+
+        row_counts = dark.sum(axis=1)
+        col_counts = dark.sum(axis=0)
+
+        row_indices = np.where(row_counts > max(24, int(width * 0.025)))[0]
+        col_indices = np.where(col_counts > max(12, int(height * 0.01)))[0]
+        if len(row_indices) == 0 or len(col_indices) == 0:
+            return image, (0, 0, width, height)
+
+        pad_x = max(24, width // 40)
+        pad_y = max(24, height // 40)
+        x0 = max(0, int(col_indices[0]) - pad_x)
+        y0 = max(0, int(row_indices[0]) - pad_y)
+        x1 = min(width, int(col_indices[-1]) + pad_x)
+        y1 = min(height, int(row_indices[-1]) + pad_y)
+
+        if (x1 - x0) < width * 0.45 or (y1 - y0) < height * 0.45:
+            return image, (0, 0, width, height)
+        return image.crop((x0, y0, x1, y1)), (x0, y0, x1, y1)
+
+    @staticmethod
+    def _remap_page_payload(
+        payload: List[Dict[str, Any]],
+        crop_box: Tuple[int, int, int, int],
+        full_size: Tuple[int, int],
+    ) -> List[Dict[str, Any]]:
+        if not payload:
+            return []
+
+        crop_x0, crop_y0, crop_x1, crop_y1 = crop_box
+        crop_width = max(1, crop_x1 - crop_x0)
+        crop_height = max(1, crop_y1 - crop_y0)
+        full_width, full_height = full_size
+
+        remapped: List[Dict[str, Any]] = []
+        for item in payload:
+            bbox = item.get("bbox")
+            if not bbox or len(bbox) != 4:
+                remapped.append(item)
+                continue
+
+            left = (crop_x0 + (bbox[0] * crop_width)) / full_width
+            top = (crop_y0 + (bbox[1] * crop_height)) / full_height
+            right = (crop_x0 + (bbox[2] * crop_width)) / full_width
+            bottom = (crop_y0 + (bbox[3] * crop_height)) / full_height
+            remapped.append({**item, "bbox": [left, top, right, bottom]})
+        return remapped
 
     @staticmethod
     def _extract_pdf_text_items(page: fitz.Page, page_number: int) -> List[Dict[str, Any]]:
@@ -420,12 +552,13 @@ class SheetMusicAnalyzer:
         return merged
 
     @staticmethod
-    def _extract_full_score_with_omr(image_path: str, page_number: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def _extract_full_score_with_omr(image_path: str, page_number: int, skip_deskew: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         with SheetMusicAnalyzer.OMR_LOCK:
             SheetMusicAnalyzer._patch_oemer_runtime()
             oemer_ete.clear_data()
+            prepared_path = SheetMusicAnalyzer._prepare_omr_source_image(image_path)
             try:
-                omr_data, systems, width, height = SheetMusicAnalyzer._run_full_omr(image_path)
+                omr_data, systems, width, height = SheetMusicAnalyzer._run_full_omr(prepared_path, skip_deskew=skip_deskew)
                 items: List[Dict[str, Any]] = []
                 items.extend(SheetMusicAnalyzer._serialize_omr_barlines(omr_data["barlines"], page_number, width, height))
                 items.extend(SheetMusicAnalyzer._serialize_omr_clefs(omr_data["clefs"], page_number, width, height))
@@ -443,7 +576,55 @@ class SheetMusicAnalyzer:
                 ]
                 return items, normalized_systems
             finally:
+                if os.path.exists(prepared_path):
+                    os.remove(prepared_path)
                 oemer_ete.clear_data()
+
+    @staticmethod
+    def _prepare_omr_source_image(image_path: str) -> str:
+        with Image.open(image_path) as source:
+            prepared = SheetMusicAnalyzer._normalize_omr_image(source)
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
+            prepared.save(handle.name)
+            return handle.name
+
+    @staticmethod
+    def _normalize_omr_image(source: Image.Image) -> Image.Image:
+        rgba = source.convert("RGBA")
+        canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        composed = Image.alpha_composite(canvas, rgba).convert("L")
+
+        grayscale = np.array(composed, dtype=np.uint8)
+        if float(np.median(grayscale)) < 96:
+            grayscale = 255 - grayscale
+
+        grayscale = cv2.normalize(grayscale, None, 0, 255, cv2.NORM_MINMAX)
+        enhanced = ImageOps.autocontrast(Image.fromarray(grayscale), cutoff=1)
+        enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.5, percent=175, threshold=2))
+
+        normalized = np.array(enhanced, dtype=np.uint8)
+        binary = cv2.adaptiveThreshold(
+            normalized,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            31,
+            11,
+        )
+        blended = cv2.addWeighted(normalized, 0.55, binary, 0.45, 0)
+
+        height, width = blended.shape
+        min_side = min(height, width)
+        if min_side < 1200:
+            scale = 1200 / float(min_side)
+            blended = cv2.resize(
+                blended,
+                (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+
+        return Image.fromarray(blended).convert("RGB")
 
     @staticmethod
     def _extract_vertical_lines_from_page(page: fitz.Page, width: float, height: float) -> List[Dict[str, float]]:
@@ -641,52 +822,78 @@ class SheetMusicAnalyzer:
         return positions
 
     @staticmethod
-    def _run_full_omr(image_path: str) -> Tuple[Dict[str, List[Any]], List[Dict[str, Any]], int, int]:
+    def _run_full_omr(image_path: str, skip_deskew: bool = False) -> Tuple[Dict[str, List[Any]], List[Dict[str, Any]], int, int]:
         staff, symbols, stems_rests, notehead, clefs_keys = oemer_ete.generate_pred(image_path, use_tf=False)
 
         image = cv2.imread(image_path)
         image = cv2.resize(image, (staff.shape[1], staff.shape[0]))
 
-        coords_x, coords_y = estimate_coords(staff)
-        staff = dewarp(staff, coords_x, coords_y)
-        symbols = dewarp(symbols, coords_x, coords_y)
-        stems_rests = dewarp(stems_rests, coords_x, coords_y)
-        notehead = dewarp(notehead, coords_x, coords_y)
-        clefs_keys = dewarp(clefs_keys, coords_x, coords_y)
-        for channel in range(image.shape[2]):
-            image[..., channel] = dewarp(image[..., channel], coords_x, coords_y)
+        if not skip_deskew:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", RuntimeWarning)
+                    coords_x, coords_y = estimate_coords(staff)
+                if not np.isfinite(coords_x).all() or not np.isfinite(coords_y).all():
+                    raise ValueError("Non-finite dewarp coordinates")
+
+                staff = dewarp(staff, coords_x, coords_y)
+                symbols = dewarp(symbols, coords_x, coords_y)
+                stems_rests = dewarp(stems_rests, coords_x, coords_y)
+                notehead = dewarp(notehead, coords_x, coords_y)
+                clefs_keys = dewarp(clefs_keys, coords_x, coords_y)
+                for channel in range(image.shape[2]):
+                    image[..., channel] = dewarp(image[..., channel], coords_x, coords_y)
+            except Exception:
+                # Some PDF pages fail to produce stable deskew coordinates.
+                # In that case continue with the raw predictions instead of dropping the page.
+                pass
 
         combined_symbols = symbols + stems_rests + clefs_keys
         combined_symbols[combined_symbols > 1] = 1
 
         oemer_layers.register_layer("stems_rests_pred", stems_rests)
+        oemer_layers.register_layer("clefs_keys_pred", clefs_keys)
         oemer_layers.register_layer("notehead_pred", notehead)
         oemer_layers.register_layer("symbols_pred", combined_symbols)
         oemer_layers.register_layer("staff_pred", staff)
         oemer_layers.register_layer("original_image", image)
 
-        staffs, zones = staff_extract()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            staffs, zones = staff_extract()
         oemer_layers.register_layer("staffs", staffs)
         oemer_layers.register_layer("zones", zones)
 
-        notes = note_extract()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            notes = note_extract()
         oemer_layers.register_layer("notes", np.array(notes))
         oemer_layers.register_layer("note_id", np.zeros(combined_symbols.shape, dtype=int) - 1)
         oemer_ete.register_note_id()
 
-        groups, group_map = group_extract()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            groups, group_map = group_extract()
         oemer_layers.register_layer("note_groups", np.array(groups))
         oemer_layers.register_layer("group_map", group_map)
 
-        barlines, clefs, sfns, rests = symbol_extract()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            barlines, clefs, sfns, rests = symbol_extract()
         oemer_layers.register_layer("barlines", np.array(barlines))
         oemer_layers.register_layer("clefs", np.array(clefs))
         oemer_layers.register_layer("sfns", np.array(sfns))
         oemer_layers.register_layer("rests", np.array(rests))
-        rhythm_extract()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            rhythm_extract()
 
         notes = np.asarray(oemer_layers.get_layer("notes"), dtype=object).reshape(-1).tolist()
         systems = SheetMusicAnalyzer._collect_systems(np.asarray(staffs, dtype=object).reshape(-1).tolist())
+        if not systems:
+            systems = SheetMusicAnalyzer._infer_systems_from_omr_items(
+                [*notes, *list(barlines), *list(clefs), *list(sfns), *list(rests)]
+            )
 
         return {
             "barlines": list(barlines),
@@ -820,6 +1027,7 @@ class SheetMusicAnalyzer:
     @staticmethod
     def _patch_oemer_runtime() -> None:
         oemer_ete.inference = SheetMusicAnalyzer._cpu_inference
+        oemer_inference.inference = SheetMusicAnalyzer._cpu_inference
 
     @staticmethod
     def _cpu_inference(
@@ -900,6 +1108,38 @@ class SheetMusicAnalyzer:
                 {
                     "system": group + 1,
                     "track_count": len(group_staffs),
+                    "bbox": [x0, y0, x1, y1],
+                }
+            )
+        return systems
+
+    @staticmethod
+    def _infer_systems_from_omr_items(items: Iterable[Any]) -> List[Dict[str, Any]]:
+        grouped: Dict[int, List[Any]] = defaultdict(list)
+        for item in items:
+            bbox = getattr(item, "bbox", None)
+            if bbox is None:
+                continue
+            group = int(getattr(item, "group", 0) or 0)
+            grouped[group].append(item)
+
+        systems: List[Dict[str, Any]] = []
+        for group, group_items in sorted(grouped.items()):
+            if not group_items:
+                continue
+            x0 = min(float(item.bbox[0]) for item in group_items)
+            y0 = min(float(item.bbox[1]) for item in group_items)
+            x1 = max(float(item.bbox[2]) for item in group_items)
+            y1 = max(float(item.bbox[3]) for item in group_items)
+            track_count = len({
+                int(track)
+                for track in (getattr(item, "track", None) for item in group_items)
+                if track is not None
+            }) or 1
+            systems.append(
+                {
+                    "system": group + 1,
+                    "track_count": track_count,
                     "bbox": [x0, y0, x1, y1],
                 }
             )

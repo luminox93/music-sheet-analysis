@@ -179,6 +179,31 @@ header p {
     background: rgba(255, 255, 255, 0.03);
 }
 
+.layer-controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.9rem;
+}
+
+.layer-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.45rem 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-muted);
+    font-size: 0.84rem;
+    cursor: pointer;
+    user-select: none;
+}
+
+.layer-chip input {
+    accent-color: #38bdf8;
+}
+
 .stage-head h2,
 .analysis-panel-title {
     font-family: 'Outfit', sans-serif;
@@ -215,37 +240,77 @@ header p {
 .score-overlay {
     position: absolute;
     inset: 0;
+    z-index: 2;
     pointer-events: none;
+    overflow: visible;
 }
 
 .analysis-marker {
     position: absolute;
-    border: 1px solid var(--overlay-outline);
+    border: 2px solid var(--overlay-outline);
     border-radius: 0.35rem;
-    min-width: 4px;
-    min-height: 4px;
+    min-width: 6px;
+    min-height: 6px;
     background: var(--overlay-soft);
     pointer-events: auto;
     cursor: help;
-    transition: opacity 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
-    opacity: 0.82;
+    transition: opacity 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+    opacity: 0.96;
+    z-index: 1;
+    box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.08), inset 0 0 0 1px rgba(255, 255, 255, 0.2);
 }
 
 .analysis-marker--chord {
-    border-color: var(--overlay-outline);
-    background: var(--overlay-soft);
+    border-color: rgba(14, 165, 233, 0.98);
+    background: rgba(56, 189, 248, 0.22);
 }
 
 .analysis-marker--time_signature {
-    border-color: rgba(250, 204, 21, 0.86);
-    background: var(--overlay-warm);
+    border-color: rgba(245, 158, 11, 0.98);
+    background: rgba(250, 204, 21, 0.24);
 }
 
 .analysis-marker--barline {
-    border-color: var(--overlay-line);
-    background: rgba(34, 197, 94, 0.18);
+    border-color: rgba(22, 163, 74, 0.98);
+    background: rgba(34, 197, 94, 0.28);
     border-radius: 999px;
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2);
+}
+
+.analysis-marker--system {
+    border-color: rgba(71, 85, 105, 0.88);
+    background: rgba(148, 163, 184, 0.08);
+    border-style: dashed;
+}
+
+.analysis-marker--measure {
+    border-color: rgba(245, 158, 11, 0.92);
+    background: rgba(250, 204, 21, 0.12);
+}
+
+.analysis-marker--note {
+    border-color: rgba(239, 68, 68, 0.98);
+    background: rgba(248, 113, 113, 0.22);
+}
+
+.analysis-marker--rest {
+    border-color: rgba(168, 85, 247, 0.98);
+    background: rgba(192, 132, 252, 0.22);
+}
+
+.analysis-marker--clef {
+    border-color: rgba(13, 148, 136, 0.98);
+    background: rgba(45, 212, 191, 0.22);
+}
+
+.analysis-marker--accidental {
+    border-color: rgba(234, 88, 12, 0.98);
+    background: rgba(251, 191, 36, 0.22);
+}
+
+.analysis-marker--key_signature {
+    border-color: rgba(219, 39, 119, 0.98);
+    background: rgba(244, 114, 182, 0.22);
 }
 
 .analysis-marker--generic {
@@ -255,35 +320,76 @@ header p {
 
 .analysis-marker:hover {
     opacity: 1;
-    transform: scale(1.02);
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18), 0 0 14px rgba(56, 189, 248, 0.18);
+    transform: scale(1.03);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.18), 0 0 18px rgba(15, 23, 42, 0.18);
     z-index: 4;
+}
+
+.analysis-marker--clickable {
+    cursor: pointer;
+}
+
+.analysis-marker.is-active {
+    z-index: 5;
+    box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.16), 0 0 18px rgba(56, 189, 248, 0.28);
+}
+
+.analysis-marker--chord.is-active {
+    background: rgba(14, 165, 233, 0.38);
+    border-color: rgba(2, 132, 199, 1);
 }
 
 .analysis-tooltip {
     position: absolute;
     left: 0;
-    top: -1.3rem;
-    max-width: 160px;
-    padding: 0.18rem 0.4rem;
+    top: -0.4rem;
+    max-width: 240px;
+    min-width: 150px;
+    padding: 0.45rem 0.55rem;
     border-radius: 0.45rem;
     background: rgba(15, 23, 42, 0.92);
     color: #f8fafc;
     font-size: 0.7rem;
-    font-weight: 700;
-    line-height: 1.1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: normal;
     opacity: 0;
     transform: translateY(4px);
     transition: opacity 0.12s ease, transform 0.12s ease;
     pointer-events: none;
+    z-index: 10;
+}
+
+.analysis-tooltip div + div {
+    margin-top: 0.16rem;
 }
 
 .analysis-marker:hover .analysis-tooltip {
     opacity: 1;
     transform: translateY(0);
+}
+
+.analysis-inline-label {
+    position: absolute;
+    left: calc(100% + 0.4rem);
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 0.16rem 0.4rem;
+    border-radius: 999px;
+    border: 1px solid rgba(14, 165, 233, 0.45);
+    background: rgba(248, 250, 252, 0.96);
+    color: #0f172a;
+    font-size: 0.72rem;
+    font-weight: 700;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+.analysis-marker--chord:hover .analysis-inline-label,
+.analysis-marker--chord.is-active .analysis-inline-label {
+    opacity: 1;
 }
 
 .analysis-grid {
@@ -301,6 +407,19 @@ header p {
     border: 1px solid var(--glass-border);
     border-radius: 1rem;
     background: rgba(255, 255, 255, 0.03);
+}
+
+.analysis-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+}
+
+.analysis-section-title {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
 }
 
 .analysis-chip-grid {
@@ -331,6 +450,11 @@ header p {
 .analysis-chip--measure {
     border-color: rgba(129, 140, 248, 0.38);
     background: rgba(30, 41, 59, 0.72);
+}
+
+.analysis-chip--system {
+    border-color: rgba(148, 163, 184, 0.35);
+    background: rgba(51, 65, 85, 0.62);
 }
 
 .analysis-chip-type {

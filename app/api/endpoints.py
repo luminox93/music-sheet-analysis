@@ -1,7 +1,8 @@
 import os
 import shutil
+import threading
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -13,7 +14,8 @@ router = APIRouter()
 UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-tasks: Dict[str, Dict] = {}
+tasks: Dict[str, Dict[str, Any]] = {}
+tasks_lock = threading.Lock()
 
 
 class AnalysisItemResult(BaseModel):
@@ -45,20 +47,118 @@ class MeasureResult(BaseModel):
 
 class UploadResponse(BaseModel):
     task_id: str
+    status: str
+    stage: str
+    revision: int
     message: str
     result: Optional[List[AnalysisItemResult]] = None
     metadata: Optional[Dict[str, str]] = None
     systems: Optional[List[SystemResult]] = None
     measures: Optional[List[MeasureResult]] = None
+    error: Optional[str] = None
 
 
 class TaskStatus(BaseModel):
     status: str
+    stage: str
+    revision: int
+    message: str
     result: Optional[List[AnalysisItemResult]] = None
     metadata: Optional[Dict[str, str]] = None
     systems: Optional[List[SystemResult]] = None
     measures: Optional[List[MeasureResult]] = None
     error: Optional[str] = None
+
+
+def _snapshot_task(task_id: str) -> Optional[Dict[str, Any]]:
+    with tasks_lock:
+        task = tasks.get(task_id)
+        return dict(task) if task is not None else None
+
+
+def _update_task(task_id: str, **changes: Any) -> Dict[str, Any]:
+    with tasks_lock:
+        current = tasks.get(task_id, {})
+        updated = {**current, **changes}
+        updated["revision"] = int(current.get("revision", 0)) + 1
+        tasks[task_id] = updated
+        return dict(updated)
+
+
+def _build_upload_response(task_id: str, task: Dict[str, Any]) -> UploadResponse:
+    return UploadResponse(task_id=task_id, **task)
+
+
+def _has_overlay_results(items: Optional[List[Dict[str, Any]]], systems: Optional[List[Dict[str, Any]]], measures: Optional[List[Dict[str, Any]]]) -> bool:
+    return bool(items or systems or measures)
+
+
+def _select_analysis_functions(extension: str):
+    # OCR/text preview paths are intentionally disabled while OMR-only mode is active.
+    if extension == ".pdf":
+        return None, SheetMusicAnalyzer.extract_omr_from_pdf
+    if extension in {".png", ".jpg", ".jpeg", ".webp"}:
+        return None, SheetMusicAnalyzer.extract_omr_from_image
+    return None, None
+
+
+def _run_analysis_task(task_id: str, file_path: str, extension: str) -> None:
+    preview_fn, final_fn = _select_analysis_functions(extension)
+    if final_fn is None:
+        _update_task(
+            task_id,
+            status="failed",
+            stage="failed",
+            message="Unsupported file format",
+            result=None,
+            metadata=None,
+            systems=None,
+            measures=None,
+            error="Unsupported file format",
+        )
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        return
+
+    try:
+        _update_task(
+            task_id,
+            status="processing",
+            stage="omr",
+            message="OMR로 악보 전체를 분석 중...",
+            error=None,
+        )
+
+        items, metadata, systems, measures = final_fn(file_path)
+        if not _has_overlay_results(items, systems, measures):
+            raise RuntimeError("Empty OMR result")
+
+        _update_task(
+            task_id,
+            status="completed",
+            stage="completed",
+            message="OMR 악보 분석이 완료되었습니다.",
+            result=items,
+            metadata=metadata,
+            systems=systems,
+            measures=measures,
+            error=None,
+        )
+    except Exception as exc:
+        _update_task(
+            task_id,
+            status="failed",
+            stage="failed",
+            message="OMR 악보 분석에 실패했습니다.",
+            result=None,
+            metadata=None,
+            systems=None,
+            measures=None,
+            error=str(exc),
+        )
+    finally:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
 @router.post("/upload", response_model=UploadResponse)
@@ -70,58 +170,43 @@ async def upload_file(file: UploadFile = File(...)):
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    tasks[task_id] = {
-        "status": "processing",
-        "result": None,
-        "metadata": None,
-        "systems": None,
-        "measures": None,
-        "error": None,
-    }
+    task = _update_task(
+        task_id,
+        status="processing",
+        stage="queued",
+        message="업로드가 완료되었습니다. OMR 분석을 시작합니다.",
+        result=None,
+        metadata=None,
+        systems=None,
+        measures=None,
+        error=None,
+    )
 
-    try:
-        if extension == ".pdf":
-            items, metadata, systems, measures = SheetMusicAnalyzer.extract_text_from_pdf(file_path)
-        elif extension in {".png", ".jpg", ".jpeg", ".webp"}:
-            items, metadata, systems, measures = SheetMusicAnalyzer.extract_text_from_image(file_path)
-        else:
-            tasks[task_id] = {"status": "failed", "error": "Unsupported file format"}
-            return UploadResponse(task_id=task_id, message="Unsupported file format")
-
-        tasks[task_id] = {
-            "status": "completed",
-            "result": items,
-            "metadata": metadata,
-            "systems": systems,
-            "measures": measures,
-            "error": None,
-        }
-        return UploadResponse(
-            task_id=task_id,
-            message="Analysis completed",
-            result=items,
-            metadata=metadata,
-            systems=systems,
-            measures=measures,
-        )
-    except Exception as exc:
-        tasks[task_id] = {
-            "status": "failed",
-            "result": None,
-            "metadata": None,
-            "systems": None,
-            "measures": None,
-            "error": str(exc),
-        }
-        return UploadResponse(task_id=task_id, message=f"Analysis failed: {exc}")
-    finally:
+    preview_fn, final_fn = _select_analysis_functions(extension)
+    if final_fn is None:
         if os.path.exists(file_path):
             os.remove(file_path)
+        task = _update_task(
+            task_id,
+            status="failed",
+            stage="failed",
+            message="Unsupported file format",
+            result=None,
+            metadata=None,
+            systems=None,
+            measures=None,
+            error="Unsupported file format",
+        )
+        return _build_upload_response(task_id, task)
+
+    worker = threading.Thread(target=_run_analysis_task, args=(task_id, file_path, extension), daemon=True)
+    worker.start()
+    return _build_upload_response(task_id, task)
 
 
 @router.get("/status/{task_id}", response_model=TaskStatus)
 async def get_status(task_id: str):
-    task = tasks.get(task_id)
+    task = _snapshot_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
     return TaskStatus(**task)
